@@ -615,6 +615,7 @@ static int execute_pipeline(const char *text, int background) {
             if (job_count < 32) {
                 jobs[job_count].pid = pid;
                 strncpy(jobs[job_count].command, text, sizeof(jobs[job_count].command) - 1);
+                jobs[job_count].command[sizeof(jobs[job_count].command) - 1] = 0;
                 jobs[job_count].done = 0;
                 job_count++;
             }

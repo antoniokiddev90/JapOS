@@ -143,9 +143,21 @@ static void apply_ansi(char final) {
     case 'J':
         if (p0 == 2 || p0 == 3) clear_grid();
         else {
-            for (int x = cursor_x; x < cols; x++) { grid_char[cursor_y][x] = ' '; draw_cell(x, cursor_y); }
+            /* Reset attributes on erased cells too, like CSI K does.
+             * Otherwise a previous colored background stays on cleared rows. */
+            for (int x = cursor_x; x < cols; x++) {
+                grid_char[cursor_y][x] = ' ';
+                grid_fg[cursor_y][x] = fg_color;
+                grid_bg[cursor_y][x] = bg_color;
+                draw_cell(x, cursor_y);
+            }
             for (int y = cursor_y + 1; y < rows; y++)
-                for (int x = 0; x < cols; x++) { grid_char[y][x] = ' '; draw_cell(x, y); }
+                for (int x = 0; x < cols; x++) {
+                    grid_char[y][x] = ' ';
+                    grid_fg[y][x] = fg_color;
+                    grid_bg[y][x] = bg_color;
+                    draw_cell(x, y);
+                }
         }
         break;
     case 'K':

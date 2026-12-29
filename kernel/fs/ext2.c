@@ -883,15 +883,22 @@ struct inode *ext2_mount(struct blkdev *dev) {
     uint8_t super[1024];
     if (blkdev_read(dev, 1024, super, sizeof(super)) != 0) return NULL;
     if (*(uint16_t *)(super + 56) != 0xef53) return NULL;
+    uint32_t blocks_count = *(uint32_t *)(super + 4);
+    uint32_t first_data_block = *(uint32_t *)(super + 20);
+    uint32_t log_block_size = *(uint32_t *)(super + 24);
+    uint32_t blocks_per_group = *(uint32_t *)(super + 32);
+    uint32_t inodes_per_group = *(uint32_t *)(super + 40);
+    if (log_block_size > 2 || !blocks_per_group || !inodes_per_group ||
+        blocks_count <= first_data_block) return NULL;
     struct ext2_fs *fs = kmalloc(sizeof(*fs));
     memset(fs, 0, sizeof(*fs));
     fs->dev = dev;
     fs->inodes_count = *(uint32_t *)(super + 0);
-    fs->blocks_count = *(uint32_t *)(super + 4);
-    fs->first_data_block = *(uint32_t *)(super + 20);
-    fs->block_size = 1024U << *(uint32_t *)(super + 24);
-    fs->blocks_per_group = *(uint32_t *)(super + 32);
-    fs->inodes_per_group = *(uint32_t *)(super + 40);
+    fs->blocks_count = blocks_count;
+    fs->first_data_block = first_data_block;
+    fs->block_size = 1024U << log_block_size;
+    fs->blocks_per_group = blocks_per_group;
+    fs->inodes_per_group = inodes_per_group;
     uint32_t rev = *(uint32_t *)(super + 76);
     fs->inode_size = rev >= 1 ? *(uint16_t *)(super + 88) : 128;
     if (fs->inode_size < 128) fs->inode_size = 128;

@@ -1929,21 +1929,26 @@ int net_ioctl(uint64_t request, struct ifreq *data) {
     }
 }
 void net_format_proc(int kind, char *buf, size_t size) {
+#define NET_PROC_PRINT(...) do {                                       \
+    if (pos < size) {                                                  \
+        int written = ksnprintf(buf + pos, size - pos, __VA_ARGS__);   \
+        if (written > 0) {                                             \
+            pos += (size_t)written;                                    \
+            if (pos > size) pos = size;                                \
+        }                                                              \
+    }                                                                  \
+} while (0)
     size_t pos = 0;
     if (size) buf[0] = 0;
     if (kind == 1) {
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 "Inter-|   Receive                                                |  Transmit\n");
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 "    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+        NET_PROC_PRINT("Inter-|   Receive                                                |  Transmit\n");
+        NET_PROC_PRINT(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+        NET_PROC_PRINT("    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
         if (config.present) {
-            pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                     "  eth0: %lu %lu %lu %lu 0 0 0 0 %lu %lu %lu 0 0 0 0 0\n",
-                                     config.rx_bytes, config.rx_packets, config.rx_errors,
-                                     config.rx_dropped, config.tx_bytes, config.tx_packets,
-                                     config.tx_errors);
+            NET_PROC_PRINT("  eth0: %lu %lu %lu %lu 0 0 0 0 %lu %lu %lu 0 0 0 0 0\n",
+                           config.rx_bytes, config.rx_packets, config.rx_errors,
+                           config.rx_dropped, config.tx_bytes, config.tx_packets,
+                           config.tx_errors);
         }
     } else if (kind == 2) {
         char ip[16], gateway[16], mask[16], network[16];
@@ -1951,34 +1956,28 @@ void net_format_proc(int kind, char *buf, size_t size) {
         format_ip(config.gateway, gateway, sizeof(gateway));
         format_ip(config.netmask, mask, sizeof(mask));
         format_ip(config.ip & config.netmask, network, sizeof(network));
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 "Iface Destination Gateway Flags Metric Mask\n");
+        NET_PROC_PRINT("Iface Destination Gateway Flags Metric Mask\n");
         if (config.ip) {
-            pos += (size_t)ksnprintf(buf + pos, size - pos, "eth0 %s 0.0.0.0 U 0 %s\n",
-                                     network, mask);
+            NET_PROC_PRINT("eth0 %s 0.0.0.0 U 0 %s\n", network, mask);
             if (config.gateway) {
-                pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                         "eth0 0.0.0.0 %s UG 0 0.0.0.0\n", gateway);
+                NET_PROC_PRINT("eth0 0.0.0.0 %s UG 0 0.0.0.0\n", gateway);
             }
         }
-        pos += (size_t)ksnprintf(buf + pos, size - pos, "lo 127.0.0.0 0.0.0.0 U 0 255.0.0.0\n");
+        NET_PROC_PRINT("lo 127.0.0.0 0.0.0.0 U 0 255.0.0.0\n");
         (void)ip;
     } else if (kind == 3) {
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 "IP address       HW type     Flags       HW address            Mask     Device\n");
+        NET_PROC_PRINT("IP address       HW type     Flags       HW address            Mask     Device\n");
         for (int i = 0; i < ARP_CACHE_SIZE && pos + 96 < size; i++) {
             if (!arp_cache[i].valid || arp_cache[i].expires_at <= tick_count) continue;
             char ip[16];
             format_ip(arp_cache[i].ip, ip, sizeof(ip));
-            pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                     "%s 0x1 0x2 %02x:%02x:%02x:%02x:%02x:%02x * eth0\n",
-                                     ip, arp_cache[i].mac[0], arp_cache[i].mac[1],
-                                     arp_cache[i].mac[2], arp_cache[i].mac[3],
-                                     arp_cache[i].mac[4], arp_cache[i].mac[5]);
+            NET_PROC_PRINT("%s 0x1 0x2 %02x:%02x:%02x:%02x:%02x:%02x * eth0\n",
+                           ip, arp_cache[i].mac[0], arp_cache[i].mac[1],
+                           arp_cache[i].mac[2], arp_cache[i].mac[3],
+                           arp_cache[i].mac[4], arp_cache[i].mac[5]);
         }
     } else if (kind == 4 || kind == 5) {
-        pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                 "  sl  local_address rem_address   st tx_queue rx_queue\n");
+        NET_PROC_PRINT("  sl  local_address rem_address   st tx_queue rx_queue\n");
         int index = 0;
         for (struct socket *sock = socket_list; sock && pos + 128 < size; sock = sock->next) {
             if (kind == 4 && sock->type != SOCK_STREAM) continue;
@@ -1986,14 +1985,14 @@ void net_format_proc(int kind, char *buf, size_t size) {
             char local[16], remote[16];
             format_ip(sock->local_ip, local, sizeof(local));
             format_ip(sock->remote_ip, remote, sizeof(remote));
-            pos += (size_t)ksnprintf(buf + pos, size - pos,
-                                     "%4d: %s:%u %s:%u %02x %08lu:%08lu\n", index++,
-                                     local, sock->local_port, remote, sock->remote_port,
-                                     sock->state, sock->send_length,
-                                     sock->type == SOCK_STREAM ? sock->recv_length :
-                                                                 sock->recv_queue_bytes);
+            NET_PROC_PRINT("%4d: %s:%u %s:%u %02x %08lu:%08lu\n", index++,
+                           local, sock->local_port, remote, sock->remote_port,
+                           sock->state, sock->send_length,
+                           sock->type == SOCK_STREAM ? sock->recv_length :
+                                                       sock->recv_queue_bytes);
         }
     }
+#undef NET_PROC_PRINT
 }
 static void net_process_loopback(void) {
     while (loopback_head) {

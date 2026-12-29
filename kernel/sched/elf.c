@@ -52,6 +52,8 @@ int elf_load(struct address_space *as, struct file *f, uint64_t *entry_out, uint
     for (int i = 0; i < header.phnum; i++) {
         struct elf64_phdr *phdr = &phdrs[i];
         if (phdr->type != 1 || phdr->memsz == 0) continue;
+        if (phdr->filesz > phdr->memsz) return -ENOEXEC;
+        if (phdr->vaddr + phdr->memsz < phdr->vaddr) return -ENOEXEC;
         if (phdr->vaddr < USER_BASE || phdr->vaddr + phdr->memsz > USER_MMAP_BASE) return -ENOEXEC;
         uint64_t start = phdr->vaddr & PAGE_MASK;
         uint64_t end = (phdr->vaddr + phdr->memsz + PAGE_SIZE - 1) & PAGE_MASK;

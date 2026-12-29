@@ -13,7 +13,7 @@ void multiboot_parse(uint32_t magic, uint64_t info_addr) {
     uint64_t addr = info_addr + 8;
     for (;;) {
         struct mb_tag *tag = (struct mb_tag *)addr;
-        if (tag->type == 0) break;
+        if (tag->type == 0 || tag->size < 8) break;
         if (tag->type == 1) {
             const char *cmdline = (const char *)(addr + 8);
             strncpy(boot_info.cmdline, cmdline, sizeof(boot_info.cmdline) - 1);

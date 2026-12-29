@@ -1,9 +1,10 @@
 /* japos-ui - full-screen control center for the JapOS framebuffer console.
- * Uses only ANSI sequences supported by kernel/lib/console.c (CSI H, J, K, SGR)
- * and the existing userland libc, so it needs no kernel changes.
+ * Uses only ANSI sequences supported by kernel/lib/console.c:
+ * CSI H/f, A/B/C/D/G, J, K and SGR 0/1/30-37/40-47/90-97/100-107.
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,7 +15,30 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MENU_ITEMS 6
+#define MENU_ITEMS 7
+#define KEY_NONE (-1)
+#define KEY_EOF (-2)
+#define KEY_UP 128
+#define KEY_DOWN 129
+#define KEY_RIGHT 130
+#define KEY_LEFT 131
+#define KEY_PGUP 132
+#define KEY_PGDN 133
+#define KEY_F1 134
+
+/* Color indexes: 0-7 are standard ANSI colors, 8-15 are bright (SGR 90-97/100-107). */
+enum {
+    C_BLACK = 0, C_RED = 1, C_GREEN = 2, C_YELLOW = 3,
+    C_BLUE = 4, C_MAGENTA = 5, C_CYAN = 6, C_WHITE = 7,
+    C_BRED = 8 + C_RED, C_BGREEN = 8 + C_GREEN, C_BYELLOW = 8 + C_YELLOW,
+    C_BCYAN = 8 + C_CYAN, C_BWHITE = 8 + C_WHITE
+};
+
+enum { VIEW_OVERVIEW = 0, VIEW_PROCESSES, VIEW_NETWORK, VIEW_FILESYSTEMS, VIEW_HELP, VIEW_WELCOME };
+
+static const char *const view_names[VIEW_WELCOME + 1] = {
+    "System Overview", "Processes", "Network", "Filesystems", "Help & Keys", "Welcome"
+};
 
 struct menu_item {
     const char *title;
@@ -24,20 +48,62 @@ struct menu_item {
 };
 
 static const struct menu_item menu[MENU_ITEMS] = {
-    { "Shell",           "Interactive JapOS shell",          "/bin/shell", -1 },
-    { "Text Editor",     "Full-screen ANSI editor",         "/bin/edit",  -1 },
-    { "System Overview", "Uptime, memory and CPU",           NULL,          0 },
-    { "Processes",       "Live /proc process table",        NULL,          1 },
-    { "Network",         "Interfaces, routes and ARP",      NULL,          2 },
-    { "Filesystems",     "Mount points from /proc/mounts",  NULL,          3 },
+    { "Shell",           "Interactive shell",      "/bin/shell", -1 },
+    { "Text Editor",     "ANSI text editor",       "/bin/edit",  -1 },
+    { "System Overview", "Uptime, memory, CPU",    NULL, VIEW_OVERVIEW },
+    { "Processes",       "Live /proc processes",   NULL, VIEW_PROCESSES },
+    { "Network",         "Interfaces, routes",     NULL, VIEW_NETWORK },
+    { "Filesystems",     "/proc/mounts entries",   NULL, VIEW_FILESYSTEMS },
+    { "Help & Keys",     "Keys and builtins",      NULL, VIEW_HELP },
+};
+
+static const struct { const char *text; int color; } help_lines[] = {
+    { "KEYBOARD SHORTCUTS", C_BYELLOW },
+    { "  Up / Down / j / k   Move or scroll",       C_WHITE },
+    { "  1 - 7               Jump to menu item",    C_WHITE },
+    { "  Enter / Space       Open selection",       C_WHITE },
+    { "  R                   Refresh /proc data",   C_WHITE },
+    { "  ? or F1             Open or close help",   C_WHITE },
+    { "  PgUp / PgDn         Scroll this help",     C_WHITE },
+    { "  Q or Esc            Exit the control center", C_WHITE },
+    { "", C_WHITE },
+    { "SHELL COMMANDS", C_BYELLOW },
+    { "  ui        Open this control center",       C_WHITE },
+    { "  help      List shell builtins and programs", C_WHITE },
+    { "  edit <f>  Open the ANSI text editor",      C_WHITE },
+    { "  cat <f>   Read a /proc file directly",     C_WHITE },
+    { "", C_WHITE },
+    { "LIVE DATA SOURCES", C_BYELLOW },
+    { "  /proc/meminfo, /proc/cpuinfo, /proc/uptime", C_BCYAN },
+    { "  /proc/stat, /proc/net/*, /proc/mounts",    C_BCYAN },
+    { "", C_WHITE },
+    { "Status bar and views refresh every 2s.",     C_BGREEN },
 };
 
 static struct termios saved_term;
 static int term_saved;
+static int stdin_nonblock;
 static int scr_rows = 25;
 static int scr_cols = 80;
+static int menu_offset;
+
+struct sys_stats {
+    int valid;
+    int mem_total;
+    int mem_used;
+    int mem_pct;
+    int heap;
+    int procs;
+    char uptime[40];
+};
+static struct sys_stats stats;
 
 static void restore_term(void) {
+    if (stdin_nonblock) {
+        int flags = fcntl(0, F_GETFL, 0);
+        if (flags >= 0) fcntl(0, F_SETFL, flags & ~O_NONBLOCK);
+        stdin_nonblock = 0;
+    }
     if (term_saved) {
         tcsetattr(0, TCSANOW, &saved_term);
         term_saved = 0;
@@ -52,6 +118,10 @@ static int enter_raw(void) {
     raw = saved_term;
     raw.c_lflag &= (unsigned int)~(ICANON | ECHO);
     if (tcsetattr(0, TCSANOW, &raw) != 0) return -1;
+    int flags = fcntl(0, F_GETFL, 0);
+    if (flags >= 0 && !(flags & O_NONBLOCK)) {
+        if (fcntl(0, F_SETFL, flags | O_NONBLOCK) == 0) stdin_nonblock = 1;
+    }
     term_saved = 1;
     atexit(restore_term);
     return 0;
@@ -67,6 +137,20 @@ static void detect_screen(void) {
     if (scr_cols > 240) scr_cols = 240;
 }
 
+static void layout_metrics(int *menu_w, int *panel_col, int *panel_w, int *body_h, int *step) {
+    int mw = scr_cols >= 60 ? 26 : (scr_cols >= 40 ? 20 : 14);
+    int pc = mw + 3;
+    int pw = scr_cols - pc - 1;
+    int bh = scr_rows - 7;
+    if (bh < 1) bh = 1;
+    int st = (bh >= MENU_ITEMS * 2 + 2) ? 2 : 1;
+    *menu_w = mw;
+    *panel_col = pc;
+    *panel_w = pw;
+    *body_h = bh;
+    *step = st;
+}
+
 static void put_at(int row, int col, int fg, int bg, const char *fmt, ...) {
     char text[512];
     va_list ap;
@@ -75,10 +159,13 @@ static void put_at(int row, int col, int fg, int bg, const char *fmt, ...) {
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
     int max_chars = scr_cols - col + 1;
+    if (max_chars > (int)sizeof(text)) max_chars = (int)sizeof(text);
     if (max_chars < 1) return;
     text[max_chars - 1] = 0;
-    printf("\033[%d;%dH\033[%d;%dm\033[%dm%s\033[0m",
-           row, col, 30 + (fg & 7), 40 + (bg & 7), text);
+
+    int fg_code = (fg & 8) ? (90 + (fg & 7)) : (30 + (fg & 7));
+    int bg_code = (bg & 8) ? (100 + (bg & 7)) : (40 + (bg & 7));
+    printf("\033[%d;%dH\033[%d;%dm%s\033[0m", row, col, fg_code, bg_code, text);
 }
 
 static void hline(int row, int col, int width, int fg, int bg) {
@@ -95,16 +182,22 @@ static void box(int row, int col, int height, int width, const char *title) {
     if (height < 3 || width < 6) return;
     int last_row = row + height - 1;
     int last_col = col + width - 1;
-    for (int r = row; r <= last_row; r++) {
-        put_at(r, col, 6, 0, "|");
-        put_at(r, last_col, 6, 0, "|");
-    }
-    for (int c = col + 1; c < last_col; c++) {
-        put_at(row, c, 6, 0, "-");
-        put_at(last_row, c, 6, 0, "-");
+    char line[241];
+    int span = width;
+    if (span > (int)sizeof(line) - 1) span = (int)sizeof(line) - 1;
+    if (span < 2) return;
+    memset(line, '-', (size_t)span);
+    line[0] = '+';
+    line[span - 1] = '+';
+    line[span] = 0;
+    put_at(row, col, C_CYAN, C_BLACK, "%s", line);
+    put_at(last_row, col, C_CYAN, C_BLACK, "%s", line);
+    for (int r = row + 1; r < last_row; r++) {
+        put_at(r, col, C_CYAN, C_BLACK, "|");
+        put_at(r, last_col, C_CYAN, C_BLACK, "|");
     }
     if (title && *title) {
-        put_at(row, col + 2, 7, 0, " %s ", title);
+        put_at(row, col + 2, C_BWHITE, C_BLUE, " %s ", title);
     }
 }
 
@@ -171,174 +264,265 @@ static int count_processes(void) {
     return count;
 }
 
-static void draw_clock(void) {
+static void refresh_stats(void) {
+    char mem[8192], up[256];
+    stats.valid = 0;
+    stats.mem_total = stats.mem_used = stats.mem_pct = stats.heap = 0;
+    if (read_text("/proc/meminfo", mem, sizeof(mem)) >= 0) {
+        int total = find_kv_i(mem, "MemTotal:");
+        int free_kb = find_kv_i(mem, "MemFree:");
+        stats.heap = find_kv_i(mem, "HeapUsed:");
+        if (total >= 0 && free_kb >= 0) {
+            stats.mem_total = total;
+            stats.mem_used = total - free_kb;
+            stats.mem_pct = total > 0 ? (stats.mem_used * 100) / total : 0;
+            stats.valid = 1;
+        }
+    }
+    int secs = 0;
+    if (read_text("/proc/uptime", up, sizeof(up)) >= 0) secs = atoi(up);
+    if (secs < 0) secs = 0;
+    snprintf(stats.uptime, sizeof(stats.uptime), "%dd %02d:%02d",
+             secs / 86400, (secs / 3600) % 24, (secs / 60) % 60);
+    stats.procs = count_processes();
+}
+
+static void draw_header(void) {
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
     char stamp[64];
-    if (tm) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", tm);
-    else snprintf(stamp, sizeof(stamp), "--:--:--");
-    put_at(1, scr_cols - 22, 7, 3, " %s ", stamp);
+    if (tm) {
+        const char *fmt = scr_cols < 48 ? "%H:%M:%S" : "%Y-%m-%d %H:%M:%S";
+        strftime(stamp, sizeof(stamp), fmt, tm);
+    } else {
+        snprintf(stamp, sizeof(stamp), "--:--:--");
+    }
+    hline(1, 1, scr_cols, C_BWHITE, C_BLUE);
+    put_at(1, 2, C_BWHITE, C_BLUE, " JapOS Control Center ");
+    int label_len = (int)strlen(stamp) + 2;
+    int col = scr_cols - label_len;
+    if (col > 24) put_at(1, col, C_BWHITE, C_RED, " %s ", stamp);
+}
+
+static void draw_status(int active_view) {
+    hline(2, 1, scr_cols, C_WHITE, C_BLACK);
+    int col = 2;
+    if (stats.valid) {
+        int bar_w = 10;
+        int filled = (stats.mem_pct * bar_w + 50) / 100;
+        if (filled > bar_w) filled = bar_w;
+        char bar[16];
+        for (int i = 0; i < bar_w; i++) bar[i] = i < filled ? '#' : '.';
+        bar[bar_w] = 0;
+        int bar_fg = stats.mem_pct >= 90 ? C_BRED : (stats.mem_pct >= 70 ? C_BYELLOW : C_BGREEN);
+        put_at(2, col, C_BCYAN, C_BLACK, "MEM");
+        col += 4;
+        put_at(2, col, bar_fg, C_BLACK, "[%s]", bar);
+        col += bar_w + 3;
+        char pct[16];
+        snprintf(pct, sizeof(pct), "%d%%", stats.mem_pct);
+        put_at(2, col, C_BWHITE, C_BLACK, "%s", pct);
+        col += (int)strlen(pct) + 2;
+    } else {
+        put_at(2, col, C_BRED, C_BLACK, "MEM n/a");
+        col += 9;
+    }
+    char procs[24];
+    snprintf(procs, sizeof(procs), "PROCS %d", stats.procs);
+    if (col + (int)strlen(procs) + 2 <= scr_cols) {
+        put_at(2, col, C_BCYAN, C_BLACK, "%s", procs);
+        col += (int)strlen(procs) + 2;
+    }
+    char up[32];
+    snprintf(up, sizeof(up), "UP %s", stats.uptime);
+    if (col + (int)strlen(up) + 2 <= scr_cols) {
+        put_at(2, col, C_BCYAN, C_BLACK, "%s", up);
+        col += (int)strlen(up) + 2;
+    }
+    const char *name = view_names[active_view <= VIEW_WELCOME ? active_view : VIEW_WELCOME];
+    int vcol = scr_cols - (int)strlen(name) - 4;
+    if (vcol > col) put_at(2, vcol, C_BWHITE, C_MAGENTA, " %s ", name);
 }
 
 static void draw_frame(int selected, int active_view) {
-    int body_top = 4;
-    int body_h = scr_rows - 5;
-    int menu_w = 26;
-    int panel_col = menu_w + 3;
-    int panel_w = scr_cols - panel_col - 1;
+    int menu_w, panel_col, panel_w, body_h, step;
+    layout_metrics(&menu_w, &panel_col, &panel_w, &body_h, &step);
 
     fputs("\033[2J", stdout);
-    hline(1, 1, scr_cols, 7, 3);
-    put_at(1, 2, 0, 3, " JapOS Control Center ");
-    draw_clock();
+    draw_header();
+    draw_status(active_view);
 
-    box(3, 1, body_h + 2, menu_w, " Menu ");
-    box(3, panel_col, body_h + 2, panel_w,
-        active_view == 0 ? " System Overview " :
-        active_view == 1 ? " Processes " :
-        active_view == 2 ? " Network " :
-        active_view == 3 ? " Filesystems " : " Welcome ");
+    int box_h = scr_rows - 3;
+    box(3, 1, box_h, menu_w, "Menu");
+    if (panel_w >= 8) box(3, panel_col, box_h, panel_w, view_names[active_view]);
 
-    for (int i = 0; i < MENU_ITEMS; i++) {
-        int row = body_top + i * 2;
-        if (row > body_top + body_h - 2) break;
+    for (int i = menu_offset; i < MENU_ITEMS; i++) {
+        int row = 4 + (i - menu_offset) * step;
+        if (row > 4 + body_h - 1) break;
         int is_sel = (i == selected);
-        put_at(row, 3, is_sel ? 0 : 15, is_sel ? 3 : 0,
-               " %d %-20s", i + 1, menu[i].title);
-        if (is_sel && row + 1 <= body_top + body_h - 2) {
-            put_at(row + 1, 5, 11, 0, "%s", menu[i].hint);
+        char label[48];
+        int label_w = menu_w - 4;
+        if (label_w > (int)sizeof(label) - 1) label_w = (int)sizeof(label) - 1;
+        if (label_w < 1) break;
+        snprintf(label, (size_t)label_w + 1, " %d %s", i + 1, menu[i].title);
+        put_at(row, 3, is_sel ? C_BLACK : C_BWHITE, is_sel ? C_BYELLOW : C_BLACK, "%s", label);
+        if (is_sel && step == 2 && row + 1 <= 4 + body_h - 1) {
+            char hint[40];
+            int hint_w = menu_w - 6;
+            if (hint_w > (int)sizeof(hint) - 1) hint_w = (int)sizeof(hint) - 1;
+            if (hint_w > 0) {
+                snprintf(hint, (size_t)hint_w + 1, "%s", menu[i].hint);
+                put_at(row + 1, 5, C_BYELLOW, C_BLACK, "%s", hint);
+            }
         }
     }
 
     int foot = scr_rows;
-    hline(foot, 1, scr_cols, 7, 4);
-    put_at(foot, 2, 0, 4,
-           " Up/Down or 1-6: select   Enter: open   R: refresh   Q: exit ");
+    hline(foot, 1, scr_cols, C_BWHITE, C_BLUE);
+    if (active_view == VIEW_HELP) {
+        put_at(foot, 2, C_BWHITE, C_BLUE,
+               " Up/Dn or PgUp/PgDn: scroll   ?: close help   Q: exit ");
+    } else {
+        put_at(foot, 2, C_BWHITE, C_BLUE,
+               " Up/Dn or 1-7: select   Enter: open   R: refresh   ?: help   Q: exit ");
+    }
     fflush(stdout);
 }
 
 static void view_overview(int top, int height, int col, int width) {
-    char mem[8192], cpu[4096], up[256];
+    char cpu[4096];
     int row = top;
-    if (read_text("/proc/meminfo", mem, sizeof(mem)) < 0) strcpy(mem, "unavailable\n");
     if (read_text("/proc/cpuinfo", cpu, sizeof(cpu)) < 0) strcpy(cpu, "unavailable\n");
-    if (read_text("/proc/uptime", up, sizeof(up)) < 0) strcpy(up, "0.0 0.0\n");
-
-    int total = find_kv_i(mem, "MemTotal:");
-    int free_kb = find_kv_i(mem, "MemFree:");
-    int heap = find_kv_i(mem, "HeapUsed:");
-    int used = (total >= 0 && free_kb >= 0) ? total - free_kb : 0;
-    int pct = total > 0 ? (used * 100) / total : 0;
 
     char model[256];
     find_kv_str(cpu, "model name\t:", model, sizeof(model));
     if (!model[0]) snprintf(model, sizeof(model), "x86_64 Virtual CPU");
 
-    put_at(row++, col, 11, 0, "Kernel      : %s", "JapOS 1.0 x86_64");
-    if (row < top + height) put_at(row++, col, 15, 0, "CPU         : %s", model);
-    if (row < top + height) put_at(row++, col, 15, 0, "Processes   : %d", count_processes());
-    if (row < top + height) put_at(row++, col, 15, 0, "Uptime      : %s", up);
+    put_at(row++, col, C_BGREEN, C_BLACK, "Kernel      : %s", "JapOS 1.0 x86_64");
+    if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "CPU         : %s", model);
+    if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "Processes   : %d", stats.procs);
+    if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "Uptime      : %s", stats.uptime);
     if (row < top + height) {
-        put_at(row++, col, 11, 0, "Memory      : %d / %d kB (%d%%)", used, total, pct);
+        put_at(row++, col, C_BCYAN, C_BLACK, "Memory      : %d / %d kB (%d%%)",
+               stats.mem_used, stats.mem_total, stats.mem_pct);
     }
-    if (row < top + height) {
-        put_at(row++, col, 15, 0, "Kernel heap : %d kB", heap);
-    }
+    if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "Kernel heap : %d kB", stats.heap);
     if (row + 1 < top + height) {
         int bar_w = width - 12;
         if (bar_w > 40) bar_w = 40;
         if (bar_w < 4) bar_w = 4;
-        int filled = (pct * bar_w) / 100;
+        int filled = (stats.mem_pct * bar_w + 50) / 100;
+        if (filled > bar_w) filled = bar_w;
+        int bar_fg = stats.mem_pct >= 90 ? C_BRED : (stats.mem_pct >= 70 ? C_BYELLOW : C_BGREEN);
         char bar[64];
         for (int i = 0; i < bar_w && i < (int)sizeof(bar) - 1; i++) {
             bar[i] = i < filled ? '#' : '.';
         }
         bar[bar_w] = 0;
-        put_at(row++, col, 10, 0, "  [%s]", bar);
+        put_at(row++, col, bar_fg, C_BLACK, "  [%s]", bar);
     }
     if (row + 2 < top + height) {
         row += 2;
-        put_at(row++, col, 14, 0, "Shortcuts");
-        put_at(row++, col, 7, 0, "  ui      open this control center from the shell");
-        put_at(row++, col, 7, 0, "  edit    edit a file with the ANSI text editor");
-        put_at(row++, col, 7, 0, "  help    list all shell builtins and programs");
+        if (width > 20) hline(row++, col, width - 2, C_CYAN, C_BLACK);
+        put_at(row++, col, C_BYELLOW, C_BLACK, "Shortcuts");
+        put_at(row++, col, C_WHITE, C_BLACK, "  ui      open this control center");
+        if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "  edit    edit a file with the ANSI editor");
+        if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "  help    list shell builtins and programs");
+        if (row < top + height) put_at(row++, col, C_BCYAN, C_BLACK, "  ?       open the in-app help view");
     }
 }
 
-static void view_lines(int top, int height, int col, const char *title,
-                       const char *text, int max_lines) {
+static int view_lines(int top, int height, int col, int width, const char *text, int max_lines) {
     int row = top;
     const char *p = text;
     int count = 0;
     if (!text || !*text) {
-        put_at(row, col, 12, 0, "No data available (/proc entry missing).");
-        return;
+        if (row < top + height) put_at(row, col, C_BRED, C_BLACK, "No data available (/proc entry missing).");
+        return row - top;
     }
     while (*p && row < top + height && count < max_lines) {
         const char *end = strchr(p, '\n');
         size_t len = end ? (size_t)(end - p) : strlen(p);
         char line[256];
         if (len >= sizeof(line)) len = sizeof(line) - 1;
+        if (width > 0 && len > (size_t)width) len = (size_t)width;
         memcpy(line, p, len);
         line[len] = 0;
-        put_at(row++, col, 7, 0, "%s", line);
+        put_at(row++, col, C_WHITE, C_BLACK, "%s", line);
         count++;
         if (!end) break;
         p = end + 1;
     }
-    (void)title;
+    return row - top;
 }
 
 static void view_processes(int top, int height, int col, int width) {
     char stat[16384];
     if (read_text("/proc/stat", stat, sizeof(stat)) < 0) {
-        put_at(top, col, 12, 0, "/proc/stat unavailable");
+        put_at(top, col, C_BRED, C_BLACK, "/proc/stat unavailable");
         return;
     }
-    view_lines(top, height, col, "Processes", stat, height);
-    (void)width;
+    if (top < top + height) {
+        put_at(top, col, C_BCYAN, C_BLACK, "Process table: %d active (/proc/stat)", stats.procs);
+        view_lines(top + 1, height - 1, col, width, stat, height - 1);
+    }
 }
 
 static void view_network(int top, int height, int col, int width) {
     char dev[8192], route[8192], arp[8192];
     int row = top;
-    (void)width;
     if (read_text("/proc/net/dev", dev, sizeof(dev)) >= 0) {
-        put_at(row++, col, 11, 0, "Interfaces (/proc/net/dev)");
-        row = row < top + height ? row : top + height;
-        view_lines(row, height - (row - top), col, "dev", dev, 6);
-        row += 7;
+        put_at(row++, col, C_BCYAN, C_BLACK, "Interfaces (/proc/net/dev)");
+        row += view_lines(row, top + height - row, col, width, dev, 6);
     }
     if (row < top + height && read_text("/proc/net/route", route, sizeof(route)) >= 0) {
-        put_at(row++, col, 11, 0, "Routes (/proc/net/route)");
-        view_lines(row, height - (row - top), col, "route", route, 5);
-        row += 6;
+        row++;
+        if (row < top + height) put_at(row++, col, C_BCYAN, C_BLACK, "Routes (/proc/net/route)");
+        row += view_lines(row, top + height - row, col, width, route, 5);
     }
     if (row < top + height && read_text("/proc/net/arp", arp, sizeof(arp)) >= 0) {
-        put_at(row++, col, 11, 0, "ARP (/proc/net/arp)");
-        view_lines(row, height - (row - top), col, "arp", arp, 4);
+        row++;
+        if (row < top + height) put_at(row++, col, C_BCYAN, C_BLACK, "ARP (/proc/net/arp)");
+        view_lines(row, top + height - row, col, width, arp, 4);
     }
 }
 
 static void view_filesystems(int top, int height, int col, int width) {
     char mounts[16384];
-    (void)width;
     if (read_text("/proc/mounts", mounts, sizeof(mounts)) < 0) {
-        put_at(top, col, 12, 0, "/proc/mounts unavailable");
+        put_at(top, col, C_BRED, C_BLACK, "/proc/mounts unavailable");
         return;
     }
-    view_lines(top, height, col, "Mounts", mounts, height);
+    put_at(top, col, C_BCYAN, C_BLACK, "Mount points (/proc/mounts)");
+    view_lines(top + 1, height - 1, col, width, mounts, height - 1);
 }
 
-static void draw_view(int view, int top, int height, int col, int width) {
+static void view_help(int top, int height, int col, int width, int offset) {
+    int total = (int)(sizeof(help_lines) / sizeof(help_lines[0]));
+    if (offset < 0) offset = 0;
+    if (offset > total) offset = total;
+    int row = top;
+    for (int i = offset; i < total && row < top + height; i++) {
+        char line[256];
+        size_t len = strlen(help_lines[i].text);
+        if (width > 0 && len > (size_t)width) len = (size_t)width;
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, help_lines[i].text, len);
+        line[len] = 0;
+        put_at(row++, col, help_lines[i].color, C_BLACK, "%s", line);
+    }
+}
+
+static void draw_view(int view, int top, int height, int col, int width, int help_offset) {
     switch (view) {
-    case 0: view_overview(top, height, col, width); break;
-    case 1: view_processes(top, height, col, width); break;
-    case 2: view_network(top, height, col, width); break;
-    case 3: view_filesystems(top, height, col, width); break;
+    case VIEW_OVERVIEW:   view_overview(top, height, col, width); break;
+    case VIEW_PROCESSES:  view_processes(top, height, col, width); break;
+    case VIEW_NETWORK:    view_network(top, height, col, width); break;
+    case VIEW_FILESYSTEMS: view_filesystems(top, height, col, width); break;
+    case VIEW_HELP:       view_help(top, height, col, width, help_offset); break;
     default:
-        put_at(top, col, 11, 0, "Welcome to JapOS");
-        put_at(top + 2, col, 7, 0, "Select an item on the left and press Enter.");
+        put_at(top, col, C_BGREEN, C_BLACK, "Welcome to JapOS");
+        put_at(top + 2, col, C_WHITE, C_BLACK, "Select an item on the left and press Enter.");
         break;
     }
 }
@@ -362,22 +546,59 @@ static void launch_program(const char *path) {
     enter_raw();
 }
 
-static int read_key(void) {
+static int read_byte(int tries) {
     unsigned char c;
-    if (read(0, &c, 1) != 1) return -1;
+    for (int i = 0; i < tries; i++) {
+        ssize_t n = read(0, &c, 1);
+        if (n == 1) return (int)c;
+        if (n == 0) return KEY_EOF;
+        if (errno != EAGAIN && errno != EINTR) return KEY_EOF;
+        usleep(10000);
+    }
+    return KEY_NONE;
+}
+
+static int read_key(void) {
+    int c = read_byte(1);
+    if (c <= 0) return c;
     if (c != 27) return c;
-    unsigned char seq[2];
-    if (read(0, &seq[0], 1) != 1 || seq[0] != '[') return 27;
-    if (read(0, &seq[1], 1) != 1) return 27;
-    if (seq[1] == 'A') return 128; /* Up */
-    if (seq[1] == 'B') return 129; /* Down */
+    int s0 = read_byte(3);
+    if (s0 == KEY_EOF) return KEY_EOF;
+    if (s0 == KEY_NONE || s0 != '[') return 27;
+    int s1 = read_byte(3);
+    if (s1 == KEY_EOF) return KEY_EOF;
+    if (s1 == KEY_NONE) return 27;
+    if (s1 == 'A') return KEY_UP;
+    if (s1 == 'B') return KEY_DOWN;
+    if (s1 == 'C') return KEY_RIGHT;
+    if (s1 == 'D') return KEY_LEFT;
+    if (s1 == '5' || s1 == '6') {
+        int tilde = read_byte(3);
+        if (tilde == '~') return s1 == '5' ? KEY_PGUP : KEY_PGDN;
+        return 27;
+    }
+    if (s1 == 'O') {
+        if (read_byte(3) == 'P') return KEY_F1;
+    }
     return 27;
 }
 
+static void clamp_menu(int selected) {
+    int menu_w, panel_col, panel_w, body_h, step;
+    layout_metrics(&menu_w, &panel_col, &panel_w, &body_h, &step);
+    int slots = body_h / step;
+    if (slots < 1) slots = 1;
+    if (selected < menu_offset) menu_offset = selected;
+    if (selected >= menu_offset + slots) menu_offset = selected - slots + 1;
+    if (menu_offset < 0) menu_offset = 0;
+}
+
 int main(void) {
-    int selected = 0;
-    int active_view = 4;
+    int selected = 2;
+    int active_view = VIEW_OVERVIEW;
+    int help_offset = 0;
     int refresh_needed = 1;
+    int body_h = scr_rows - 7;
     struct timespec last, now;
 
     detect_screen();
@@ -394,26 +615,66 @@ int main(void) {
             last = now;
         }
         if (refresh_needed) {
-            int body_top = 5;
-            int body_h = scr_rows - 7;
-            int menu_w = 26;
-            int panel_col = menu_w + 3;
-            int panel_w = scr_cols - panel_col - 1;
+            int menu_w, panel_col, panel_w, step;
+            layout_metrics(&menu_w, &panel_col, &panel_w, &body_h, &step);
+            clamp_menu(selected);
+            refresh_stats();
             draw_frame(selected, active_view);
-            draw_view(active_view, body_top, body_h, panel_col + 2, panel_w - 3);
+            if (panel_w >= 8) {
+                draw_view(active_view, 5, body_h, panel_col + 2, panel_w - 4, help_offset);
+            }
             fflush(stdout);
             refresh_needed = 0;
         }
         int key = read_key();
-        if (key < 0 || key == 'q' || key == 'Q') break;
-        if (key == 128 || key == 'k' || key == 'K') {
+        if (key == KEY_NONE) {
+            usleep(50000);
+            continue;
+        }
+        if (key == KEY_EOF || key == 'q' || key == 'Q' || key == 27) break;
+
+        if (active_view == VIEW_HELP) {
+            int help_page = body_h > 2 ? body_h - 2 : 1;
+            if (key == KEY_DOWN || key == 'j' || key == 'J') {
+                help_offset++;
+                refresh_needed = 1;
+            } else if (key == KEY_UP || key == 'k' || key == 'K') {
+                if (help_offset > 0) help_offset--;
+                refresh_needed = 1;
+            } else if (key == KEY_PGDN) {
+                help_offset += help_page;
+                refresh_needed = 1;
+            } else if (key == KEY_PGUP) {
+                help_offset -= help_page;
+                if (help_offset < 0) help_offset = 0;
+                refresh_needed = 1;
+            } else if (key == '?' || key == '/' || key == KEY_F1) {
+                active_view = VIEW_OVERVIEW;
+                help_offset = 0;
+                refresh_needed = 1;
+            } else if (key >= '1' && key <= '0' + MENU_ITEMS) {
+                selected = key - '1';
+                active_view = menu[selected].view;
+                help_offset = 0;
+                refresh_needed = 1;
+            } else if (key == 'r' || key == 'R') {
+                refresh_needed = 1;
+            }
+            continue;
+        }
+
+        if (key == KEY_UP || key == 'k' || key == 'K' || key == KEY_LEFT) {
             selected = (selected + MENU_ITEMS - 1) % MENU_ITEMS;
             refresh_needed = 1;
-        } else if (key == 129 || key == 'j' || key == 'J') {
+        } else if (key == KEY_DOWN || key == 'j' || key == 'J' || key == KEY_RIGHT) {
             selected = (selected + 1) % MENU_ITEMS;
             refresh_needed = 1;
         } else if (key >= '1' && key <= '0' + MENU_ITEMS) {
             selected = key - '1';
+            refresh_needed = 1;
+        } else if (key == '?' || key == '/' || key == KEY_F1) {
+            active_view = VIEW_HELP;
+            help_offset = 0;
             refresh_needed = 1;
         } else if (key == 'r' || key == 'R') {
             refresh_needed = 1;
@@ -422,6 +683,7 @@ int main(void) {
                 launch_program(menu[selected].program);
             } else {
                 active_view = menu[selected].view;
+                help_offset = 0;
             }
             refresh_needed = 1;
         }

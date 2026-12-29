@@ -159,10 +159,13 @@ Type `ui` (or `japos-ui`) in the shell to open a full-screen control center
 rendered directly on the linear framebuffer console, using only the ANSI
 sequences already implemented by the kernel (no kernel changes required).
 
-- **Menu**: Shell, Text Editor, System Overview, Processes, Network and
-  Filesystems
-- **Navigation**: `Up`/`Down` (or `j`/`k`), digits `1`-`6`, `Enter` to open,
-  `R` to refresh, `Q` to exit
+- **Menu**: Shell, Text Editor, System Overview, Processes, Network,
+  Filesystems and Help & Keys
+- **Status bar**: always-visible clock, memory meter, process count, uptime
+  and active view, refreshed automatically every 2 seconds
+- **Navigation**: `Up`/`Down` (or `j`/`k`), digits `1`-`7`, `Enter` to open,
+  `R` to refresh, `?`/`F1` for integrated help, `PgUp`/`PgDn` to scroll help,
+  `Q` or `Esc` to exit
 - **Live data**: `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`,
   `/proc/stat`, `/proc/net/*` and `/proc/mounts`
 
