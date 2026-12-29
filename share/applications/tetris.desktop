@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Tetris
+Comment=Falling blocks puzzle game
+Exec=/usr/apps/tetris
+Icon=tetris
+Type=Application
+Categories=Game;BlocksGame;

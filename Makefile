@@ -21,18 +21,27 @@ CHIBICC_HEADERS := userland/chibicc/chibicc.h $(wildcard userland/chibicc/includ
 CHIBICC_CFLAGS := $(USER_CFLAGS) -Wno-switch -Wno-sign-compare -Wno-missing-field-initializers
 UTIL_SRC := $(wildcard userland/utils/*.c)
 UTIL_BIN := $(patsubst userland/utils/%.c,build/bin/%,$(UTIL_SRC))
-USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN)
+APP_SRC := $(wildcard userland/apps/*.c)
+APP_BIN := $(patsubst userland/apps/%.c,build/apps/%,$(APP_SRC))
+UI_C := $(wildcard userland/ui/*.c)
+UI_OBJ := $(patsubst %.c,build/%.o,$(UI_C))
+UI_CFLAGS := $(USER_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-missing-field-initializers -Wno-implicit-fallthrough
+LIBGUI := $(if $(wildcard userland/gui/gui.c),build/libgui.a)
+SHARE_FILES := $(wildcard share/icons/* share/wallpapers/* share/applications/* etc/ui.conf)
+USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/ui build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN) $(APP_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
 LIBC_HEADERS := $(shell find userland/libc/include -name '*.h')
 QEMU_NET := -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56
 QEMU_CPU := -cpu qemu64,+rdrand,+rdseed
 
-.PHONY: all kernel userland initrd iso run run-disk clean
+.PHONY: all kernel userland initrd iso run run-disk clean placeholders
 all: iso
 kernel: build/japos.elf
 userland: $(USER_BIN)
 initrd: build/initrd.tar
 iso: build/japos.iso
+placeholders:
+	python3 tools/make_placeholders.py
 
 build/japos.elf: $(KERNEL_OBJ) linker.ld
 	@mkdir -p $(dir $@)
@@ -117,12 +126,38 @@ build/bin/nc: userland/utils/nc.c build/crt0.o build/libc.a build/libmbedtls.a b
 	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/nc.o
 	$(LD) -T userland/linker.ld --gc-sections -o $@ build/crt0.o build/utils/nc.o build/tls/japos_tls.o build/libmbedtls.a build/libc.a
 
+build/userland/ui/%.o: userland/ui/%.c userland/gui/gui_protocol.h userland/stb/stb_image.h $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(UI_CFLAGS) -c $< -o $@
+
+build/bin/ui: $(UI_OBJ) build/crt0.o build/libc.a userland/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o $(UI_OBJ) build/libc.a
+
+build/userland/gui/gui.o: userland/gui/gui.c userland/gui/gui_protocol.h userland/stb/stb_image.h $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(UI_CFLAGS) -c $< -o $@
+
+build/libgui.a: build/userland/gui/gui.o
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ build/userland/gui/gui.o
+
+build/bin/guidemo: userland/utils/guidemo.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/guidemo.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/guidemo.o build/libgui.a build/libc.a
+
+build/apps/%: userland/apps/%.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/apps-obj
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/apps-obj/$*.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/apps-obj/$*.o build/libgui.a build/libc.a
+
 build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@) build/utils
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS)
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

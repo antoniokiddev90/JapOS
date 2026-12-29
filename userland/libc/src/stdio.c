@@ -215,6 +215,10 @@ int fseek(FILE *stream, long offset, int whence) {
         stream->eof = 0;
         return memstream_sync(stream);
     }
+    if (whence == SEEK_CUR) {
+        offset -= (long)(stream->buffer_len - stream->buffer_pos);
+        if (stream->ungetc_char >= 0) offset -= 1;
+    }
     stream->buffer_pos = 0;
     stream->buffer_len = 0;
     stream->ungetc_char = -1;
@@ -225,7 +229,9 @@ long ftell(FILE *stream) {
     if (stream->mem_ptr) return (long)stream->mem_len;
     off_t pos = lseek(stream->fd, 0, SEEK_CUR);
     if (pos < 0) return -1;
-    return (long)pos - (long)(stream->buffer_len - stream->buffer_pos);
+    pos -= (off_t)(stream->buffer_len - stream->buffer_pos);
+    if (stream->ungetc_char >= 0) pos -= 1;
+    return (long)pos;
 }
 void rewind(FILE *stream) { fseek(stream, 0, SEEK_SET); }
 int feof(FILE *stream) { return stream->eof; }

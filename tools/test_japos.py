@@ -235,6 +235,14 @@ class Session:
         self.send(password + "\n")
         self.read_until("japos> ")
 
+    def monitor(self, command):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(MONITOR)
+        sock.recv(4096)
+        sock.sendall((command + "\n").encode())
+        time.sleep(0.3)
+        sock.close()
+
     def screenshot(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.connect(MONITOR)
@@ -319,6 +327,91 @@ def toolchain_tests(session):
     print("TOOLCHAIN TESTS PASSED")
 
 
+def ipc_tests(session):
+    session.command("ipctest", "ipctest: all tests passed", timeout=60)
+    session.command("cat /proc/ipc", "name owner_uid owner_pid public pending")
+    session.command("ls /dev", "mouse")
+    session.command("ipctest mouse-denied", "mouse denied without video group")
+    session.command("ipctest mouse > /tmp/mouse.txt 2>&1 &")
+    time.sleep(1)
+    session.monitor("mouse_move 40 25")
+    session.monitor("mouse_button 1")
+    time.sleep(0.5)
+    session.monitor("mouse_button 0")
+    session.monitor("mouse_move -10 -5")
+    session.command("wait; cat /tmp/mouse.txt", "mouse-event", timeout=30)
+    guest_write(session, "/tmp/egid.c", [
+        "#include <stdio.h>",
+        "#include <unistd.h>",
+        'int main(void) { printf("egid=%d\\n", getegid()); return 0; }',
+    ])
+    session.command("cc /tmp/egid.c -o /tmp/egid", timeout=90)
+    session.command("chown root:video /tmp/egid && chmod 2755 /tmp/egid && ls -l /tmp/egid")
+    print("IPC MOUSE TESTS PASSED")
+
+
+def wm_tests(session):
+    session.command("ls -l /bin/ui", "-rwxr-sr-x")
+    session.command("ls /dev", "fb0")
+    session.command("ls /usr/share/icons", "files.png")
+    session.command("ls /usr/share/wallpapers", "default.jpg")
+    session.command("ls /usr/share/applications", "files.desktop")
+    session.command("ls /usr/lib", "libgui.a")
+    session.command("ls /usr/include", "gui.h")
+    session.command("cat /etc/ui.conf", "wallpaper=default")
+    output = session.command("guidemo; echo guidemo-exit=$?")
+    if "start the window manager first" not in output or "guidemo-exit=1" not in output:
+        raise AssertionError("guidemo without WM did not fail cleanly: %r" % output)
+    guest_write(session, "/tmp/guihello.c", [
+        "#include <gui.h>",
+        "#include <stdio.h>",
+        "int main(void) { gui_t *g = gui_connect(\"guihello\");",
+        "if (!g) { printf(\"no-wm\\n\"); return 3; }",
+        "int w = gui_create_window(g, \"Hello\", 320, 200, \"settings\");",
+        "gui_clear(g, w, GUI_RGB(240, 244, 248));",
+        "gui_text(g, w, 16, 16, 1, GUI_RGB(20, 30, 40), \"compiled with cc -lgui\");",
+        "gui_present(g, w); gui_destroy_window(g, w); gui_disconnect(g);",
+        "printf(\"guihello-ok\\n\"); return 0; }",
+    ])
+    session.command("cc /tmp/guihello.c -lgui -o /tmp/guihello", timeout=90)
+    session.command("/tmp/guihello; echo guihello-exit=$?", "guihello-exit=3")
+    output = session.command("ls /usr/apps")
+    for name in ["files", "notes", "term", "tasks", "image_viewer",
+                 "snake", "tetris", "pong"]:
+        if name not in output.split():
+            raise AssertionError("/usr/apps missing app %r" % name)
+    output = session.command("/usr/apps/snake; echo snake-exit=$?")
+    if "snake-exit=1" not in output:
+        raise AssertionError("snake without WM did not fail cleanly: %r" % output)
+    output = session.command("/bin/ui < /dev/null > /tmp/ui.log 2>&1 &")
+    ui_pid = background_pid(output)
+    time.sleep(2)
+    session.command("cat /proc/ipc", "ui")
+    session.command("/tmp/guihello", "guihello-ok")
+    output = session.command("guidemo > /tmp/guidemo.log 2>&1 &")
+    demo_pid = background_pid(output)
+    time.sleep(2)
+    session.command("ps", "guidemo")
+    session.screenshot()
+    session.command("kill %d; sleep 1" % demo_pid)
+    guest_write(session, "/tmp/app-note.txt", ["hello from notes app"])
+    output = session.command("/usr/apps/notes /tmp/app-note.txt > /tmp/notes.log 2>&1 &")
+    notes_pid = background_pid(output)
+    output = session.command("/usr/apps/snake > /tmp/snake.log 2>&1 &")
+    snake_pid = background_pid(output)
+    time.sleep(2)
+    output = session.command("ps")
+    if "notes" not in output or "snake" not in output:
+        raise AssertionError("apps not running: %r" % output)
+    session.screenshot()
+    session.command("kill %d %d; sleep 1; echo apps-stopped" % (notes_pid, snake_pid),
+                    "apps-stopped")
+    print("APPS TESTS PASSED")
+    session.command("kill %d; sleep 1; echo wm-stopped" % ui_pid, "wm-stopped")
+    session.command("cat /tmp/ui.log; echo ui-log-end", "ui-log-end")
+    print("WM TESTS PASSED")
+
+
 def first_boot(services):
     session = Session("first")
     try:
@@ -327,6 +420,7 @@ def first_boot(services):
         for needle in ["JapOS 1.0", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
                        "net: IPv4 stack ready", "e1000: Intel 100e", "random: ChaCha20 CSPRNG seeded from RDSEED/RDRAND",
                        "eth0: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
+                       "mouse: PS/2 mouse ready on IRQ12",
                        "init: JapOS init started (pid 1)"]:
             if needle not in boot:
                 raise AssertionError("boot log missing %r" % needle)
@@ -434,6 +528,8 @@ def first_boot(services):
         session.read_until("japos> ")
         session.command("cat /tmp/edit.txt", "edited-text")
         toolchain_tests(session)
+        ipc_tests(session)
+        wm_tests(session)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")
         session.command("echo ext2-write-works > /mnt/written.txt")
@@ -457,6 +553,10 @@ def first_boot(services):
         session.login("user", "user")
         session.command("whoami", "user")
         session.command("id", "uid=1000")
+        session.command("id", "44(video)")
+        session.command("test -r /dev/mouse && echo mouse-readable", "mouse-readable")
+        session.command("ls -l /bin/japos-ui", "japos-ui")
+        session.command("/tmp/egid", "egid=44")
         session.send("exit\n")
         session.read_until("login: ")
         print("FIRST BOOT TESTS PASSED")
@@ -493,6 +593,12 @@ def second_boot(services):
         session.command("ls -l /etc/ssl/certs", "ca-certificates.crt")
         toolchain_hello(session, "/root", "installed")
         print("INSTALLED TOOLCHAIN TESTS PASSED")
+        session.command("ls /bin/ui /usr/lib/libgui.a /usr/include/gui.h", "gui.h")
+        session.command("ls /usr/apps", "image_viewer")
+        session.command("ls /usr/share/applications", "files.desktop")
+        session.command("ls /usr/share/icons", "start.png")
+        session.command("ls /usr/share/wallpapers", "default")
+        print("INSTALLED DESKTOP TESTS PASSED")
         session.command("echo after-switch-works > /root/after-switch.txt")
         session.command("cat /root/after-switch.txt", "after-switch-works")
         session.send("exit\n")

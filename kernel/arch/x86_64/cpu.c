@@ -241,6 +241,7 @@ void irq_dispatch(regs_t *regs) {
     if (irq == 0) timer_tick();
     else if (irq == 1) keyboard_irq();
     else if (irq == 4) serial_irq();
+    else if (irq == 12) mouse_irq();
     else e1000_irq();
     pic_eoi(irq);
     if (need_resched) schedule();

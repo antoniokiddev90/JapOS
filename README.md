@@ -32,7 +32,12 @@ command-line utilities.
 - TAR initrd root filesystem, procfs, devfs, tmpfs and a read/write ext2
   implementation with direct, single, double and triple indirect blocks,
   hard links and fast/block symlinks
-- 90 system calls through int 0x80, including getrandom
+- 98 system calls through int 0x80, including getrandom, supplementary
+  groups and a message-oriented IPC subsystem with named services, channel
+  pairs, poll integration and per-direction bounded queues
+- PS/2 mouse driver on IRQ12 with IntelliMouse wheel support, absolute
+  position tracking and structured events on /dev/mouse (root:video 0660),
+  plus setuid/setgid file bits and supplementary groups at login
 - Kernel ChaCha20 CSPRNG behind getrandom, /dev/random and /dev/urandom,
   seeded from RDSEED/RDRAND when available and from timing jitter
 - Mbed TLS 3.6.8 port with TLS 1.2 and TLS 1.3, X.509 verification, SNI and
@@ -44,8 +49,10 @@ command-line utilities.
 - Shell with pipes, redirections, background jobs, sequencing, conditional
   execution, variables, quoting, builtins and script execution
 - Full-screen ANSI text editor with Ctrl+S to save and Ctrl+Q to quit
-- Full-screen graphical control center (`japos-ui`) on the framebuffer with
-  menu, live system/process/network/mount views and launcher (`ui` builtin)
+- Graphical desktop and window manager (`ui` builtin, `/bin/ui`) with
+  wallpaper, .desktop icons, taskbar, start menu, rounded windows and a
+  client graphics API over kernel IPC (`libgui`), plus the legacy
+  full-screen `japos-ui` control center
 - Network utilities: udhcp, ping, wget, ifconfig, nc and dnsd
 - Native C toolchain: chibicc C11 compiler (vendored, MIT) behind a
   `cc` driver, plus from-scratch JapOS x86-64 assembler (`as`) and static
@@ -169,24 +176,64 @@ After login the JapOS shell starts with the prompt `japos>`. Type `help`
 for the list of builtins and programs. The editor is started with
 `edit <file>`.
 
-## Graphical interface (japos-ui)
+## Graphical desktop and window manager (ui)
 
-Type `ui` (or `japos-ui`) in the shell to open a full-screen control center
-rendered directly on the linear framebuffer console, using only the ANSI
-sequences already implemented by the kernel (no kernel changes required).
+Type `ui` in the shell to open the graphical desktop. `/bin/ui` is a
+window manager that owns the framebuffer (`/dev/fb0`, root:video 0660,
+blit ioctls documented in `<sys/fb.h>`), the PS/2 mouse (`/dev/mouse`)
+and the keyboard, and serves graphical apps over the kernel IPC service
+named `ui`. It ships root:video mode 2755; apps run with the user's own
+credentials and never touch the framebuffer or mouse directly.
 
-- **Menu**: Shell, Text Editor, System Overview, Processes, Network,
-  Filesystems and Help & Keys
-- **Status bar**: always-visible clock, memory meter, process count, uptime
-  and active view, refreshed automatically every 2 seconds
-- **Navigation**: `Up`/`Down` (or `j`/`k`), digits `1`-`7`, `Enter` to open,
-  `R` to refresh, `?`/`F1` for integrated help, `PgUp`/`PgDn` to scroll help,
-  `Q` or `Esc` to exit
-- **Live data**: `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`,
-  `/proc/stat`, `/proc/net/*` and `/proc/mounts`
+- **Desktop**: wallpaper from `/etc/ui.conf`, overridden by
+  `~/.config/ui.conf` (`wallpaper=<name-or-path>`, JPG or PNG decoded
+  with the vendored stb_image, crop-to-fill), icons from
+  `/usr/share/applications/*.desktop` and `~/Desktop/*.desktop`
+  (Name, Exec, Icon, Comment), 64x64 icons from `/usr/share/icons/`
+  (`.png` or `.jpg` by base name), click to select, double-click or
+  Enter to launch. Graphical apps live in `/usr/apps/`.
+- **Taskbar and start menu**: start button with the app list, wallpaper
+  switcher (persisted to `~/.config/ui.conf`) and exit; one button per
+  open window with focus/minimize/restore; clock and date.
+- **Windows**: rounded corners, soft shadow, title bar with icon,
+  minimize and close buttons, drag by the title bar, click to focus,
+  Alt+Tab to cycle, Esc closes the start menu.
+- **Graphics API**: apps link `libgui` (`/usr/include/gui.h`,
+  `/usr/lib/libgui.a`) and compile inside JapOS with
+  `cc app.c -lgui -o app`. The API creates windows, draws primitives
+  (rectangles, rounded rectangles, lines, circles, text, JPG/PNG
+  images), provides WM-drawn buttons, text boxes and labels, and
+  delivers mouse, keyboard, widget, focus and close events with
+  `gui_poll_event` timeouts for games. `docs/gui-ipc.md` documents the
+  typed IPC protocol and the API with a complete example; `guidemo`
+  is a runnable demonstration. `docs/kernel-ipc.md` documents the IPC
+  subsystem, mouse and video group underneath.
+- **Apps**: graphical programs in `/usr/apps/`, launched from the
+  desktop, the start menu, or a shell while `ui` is running. `files`
+  browses directories and opens text in `notes` and images in
+  `image_viewer`; `notes` is a multi-line text editor with save;
+  `term` runs `/bin/shell` in a window; `tasks` lists processes from
+  `/proc` and can terminate them (pid 1, the window manager and itself
+  are protected); `image_viewer` shows JPG/PNG images and steps
+  through the folder; `snake`, `tetris` and `pong` are complete
+  keyboard/mouse games with score, pause and restart. Sources live in
+  `userland/apps/`.
+- **Legacy**: `japos-ui` is the earlier full-screen control center from
+  pull request #1, kept as a standalone binary.
 
-The interface restores the terminal mode on exit and before launching child
-programs such as `shell` and `edit`.
+The desktop icons (transparent 64x64 PNG, vivid symbols with no
+background tile) and wallpapers are generated artwork; replacing
+the files in `/usr/share/icons/` and `/usr/share/wallpapers/`
+(same base names, PNG or JPG) is enough to use different art.
+The binary icon and wallpaper assets are generated, not stored in git:
+`make placeholders` (or `python3 tools/make_placeholders.py`)
+regenerates `share/icons/` and `share/wallpapers/`, and the initrd
+build generates them automatically when they are missing. Pillow
+produces the nicer artwork; without it the script falls back to
+simple transparent PNG icons and gradient wallpapers using only the
+Python standard library, and
+without Python the desktop still runs with a gradient wallpaper and
+drawn fallback icons.
 
 ## C toolchain (cc, chibicc, as, ld)
 
@@ -249,7 +296,8 @@ downloads with Content-Length, chunked encoding and redirects, DNS over UDP
 through the local dnsd utility, TCP and UDP servers, shell and editor
 behavior, ext2 file operations, the native C toolchain (cc/chibicc/as/ld
 compiling and running hello and multi-file programs, `cc -c`, and clear
-undefined-symbol errors), jap-install, a second boot that switches
+undefined-symbol errors), IPC and mouse, the window manager and libgui
+(guidemo window over IPC, screenshot), jap-install, a second boot that switches
 root to the installed ext2 system, networking and compiling after
 switch-root, host-side debugfs checks and a clean e2fsck run.
 
@@ -274,6 +322,13 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - userland/chibicc: vendored chibicc C11 compiler, unmodified upstream files
 - userland/toolchain: JapOS assembler (`as`), static linker (`ld`) and
   toolchain documentation
+- userland/ui: graphical desktop and window manager (`/bin/ui`)
+- userland/gui: libgui client library and the GUI IPC protocol header
+- userland/apps: graphical apps installed in /usr/apps (files, notes,
+  term, tasks, image_viewer, snake, tetris, pong)
+- userland/stb: vendored stb_image.h, unmodified upstream file
+- share: desktop icons, wallpapers and .desktop entries for the initrd
+- docs: kernel IPC/mouse/video group and GUI IPC/API documentation
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd
@@ -286,9 +341,18 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - No DTLS, no TLS client-certificate requirement on the nc server, and the
   CA bundle is a static snapshot that must be refreshed for new roots
 - Plaintext passwords in /etc/passwd for the test accounts
+- Graphical desktop: one 1024x768 framebuffer, windows up to 960x660
+  content, no window resizing yet
 - C toolchain: no TLS runtime (`__thread` is rejected at link time),
   `--gc-sections` accepted without real section garbage collection, and
   inline assembly in AT&T syntax only (no Intel syntax)
+
+## Credits
+
+- [Gabriel](https://github.com/gabriel04112013gg-tech) contributed the
+  full-screen `japos-ui` control center and the shell `ui` builtin in
+  pull request #1, and helped with the design direction of the
+  graphical interface.
 
 ## License
 
@@ -296,6 +360,9 @@ JapOS is released under the MIT License. See the LICENSE file for details.
 
 chibicc in userland/chibicc is used under the MIT License. Its upstream
 license text is preserved in userland/chibicc/LICENSE.
+
+stb_image in userland/stb is used under the MIT License; its license
+text is preserved in userland/stb/stb_image.h and the NOTICE file.
 
 Mbed TLS 3.6.8 in userland/mbedtls is used under the Apache License,
 Version 2.0. Its upstream license text is preserved in

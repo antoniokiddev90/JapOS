@@ -237,6 +237,9 @@ int task_execve(const char *path, char *const argv[], char *const envp[], regs_t
         new_argv[count] = NULL;
         return task_execve(interp_path, new_argv, envp, regs);
     }
+    uint32_t exec_uid = f->inode->uid;
+    uint32_t exec_gid = f->inode->gid;
+    uint32_t exec_mode = f->inode->mode;
     struct address_space *as = vmm_create_address_space();
     if (!as) {
         file_put(f);
@@ -271,6 +274,8 @@ int task_execve(const char *path, char *const argv[], char *const envp[], regs_t
     for (int i = 1; i < SIG_COUNT; i++) {
         if (task->handlers[i] != 1) task->handlers[i] = 0;
     }
+    if (exec_mode & 04000) task->euid = exec_uid;
+    if (exec_mode & 02000) task->egid = exec_gid;
     const char *base = strrchr(path, '/');
     strncpy(task->name, base ? base + 1 : path, sizeof(task->name) - 1);
     task->name[sizeof(task->name) - 1] = 0;

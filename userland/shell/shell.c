@@ -409,25 +409,28 @@ static int run_builtin(struct command *command) {
     }
     if (strcmp(name, "help") == 0) {
         printf("JapOS shell builtins: cd pwd export unset exit echo help jobs fg wait env test source ui\n");
+        printf("  ui starts the graphical desktop (/bin/ui); japos-ui is the legacy text UI\n");
         printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
         printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
-        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root japos-ui\n");
+        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo\n");
         printf("  cc chibicc as ld\n");
         printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
         return 0;
     }
     if (strcmp(name, "ui") == 0) {
         extern char **environ;
-        char *args[2];
-        args[0] = "/bin/japos-ui";
-        args[1] = NULL;
+        char *args[32];
+        int arg_count = command->argc < 31 ? command->argc : 31;
+        args[0] = "/bin/ui";
+        for (int i = 1; i < arg_count; i++) args[i] = command->argv[i];
+        args[arg_count] = NULL;
         pid_t pid = fork();
         if (pid < 0) {
             fprintf(stderr, "ui: fork failed: %s\n", strerror(errno));
             return 1;
         }
         if (pid == 0) {
-            execve("/bin/japos-ui", args, environ);
+            execve("/bin/ui", args, environ);
             _exit(127);
         }
         int status = 0;

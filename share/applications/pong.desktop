@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Pong
+Comment=Classic paddle and ball game
+Exec=/usr/apps/pong
+Icon=pong
+Type=Application
+Categories=Game;ArcadeGame;

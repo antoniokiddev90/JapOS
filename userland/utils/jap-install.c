@@ -208,6 +208,23 @@ static int verify_file(const char *relative_path) {
     }
     return 0;
 }
+static int verify_image(const char *base_path) {
+    const char *extensions[] = { "png", "jpg" };
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
+        char relative_path[1024];
+        char source[1024];
+        char destination[1024];
+        snprintf(relative_path, sizeof(relative_path), "%s.%s", base_path, extensions[i]);
+        join_path(source, sizeof(source), "/", relative_path);
+        join_path(destination, sizeof(destination), target_root, relative_path);
+        struct stat source_stat;
+        struct stat destination_stat;
+        if (stat(source, &source_stat) == 0 && stat(destination, &destination_stat) == 0 &&
+            source_stat.st_size == destination_stat.st_size) return 0;
+    }
+    fprintf(stderr, "jap-install: verification failed for %s.png or %s.jpg\n", base_path, base_path);
+    return -1;
+}
 static int write_rc_file(const char *path, const char *device) {
     char lines[128][512];
     int line_count = 0;
@@ -360,11 +377,19 @@ int main(int argc, char **argv) {
         "bin/udhcp", "bin/ping", "bin/wget", "bin/nc", "etc/passwd", "etc/rc",
         "etc/ssl/certs/ca-certificates.crt", "bin/cc", "bin/chibicc", "bin/as",
         "bin/ld", "usr/lib/crt0.o", "usr/lib/libc.a", "usr/include/stdio.h",
-        "bin/include/stdarg.h"
+        "bin/include/stdarg.h", "bin/ui", "bin/guidemo", "usr/lib/libgui.a",
+        "usr/include/gui.h", "usr/include/sys/fb.h", "etc/ui.conf",
+        "usr/share/applications/files.desktop",
+        "usr/apps/files", "usr/apps/notes", "usr/apps/term",
+        "usr/apps/tasks", "usr/apps/image_viewer", "usr/apps/snake",
+        "usr/apps/tetris", "usr/apps/pong"
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         if (verify_file(required[i]) != 0) return 1;
     }
+    if (verify_image("usr/share/icons/files") != 0) return 1;
+    if (verify_image("usr/share/icons/start") != 0) return 1;
+    if (verify_image("usr/share/wallpapers/default") != 0) return 1;
     if (write_install_marker(selected_device) != 0) {
         fprintf(stderr, "jap-install: cannot write install marker\n");
         return 1;

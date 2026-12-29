@@ -19,6 +19,7 @@ static int ansi_private;
 volatile int console_fg_pid = -1;
 static int raw_mode;
 static int echo_enabled = 1;
+static int graphics_mode;
 static uint8_t input_queue[8192];
 static size_t input_head, input_tail;
 static char line_buffer[1024];
@@ -43,7 +44,7 @@ int console_is_raw(void) { return raw_mode; }
 int console_echo_enabled(void) { return echo_enabled; }
 
 static void draw_cell(int x, int y) {
-    if (!fb_addr || x < 0 || y < 0 || x >= cols || y >= rows) return;
+    if (!fb_addr || graphics_mode || x < 0 || y < 0 || x >= cols || y >= rows) return;
     uint8_t ch = (uint8_t)grid_char[y][x];
     uint32_t fg = grid_fg[y][x];
     uint32_t bg = grid_bg[y][x];
@@ -56,7 +57,7 @@ static void draw_cell(int x, int y) {
     }
 }
 static void draw_cursor(void) {
-    if (!fb_addr) return;
+    if (!fb_addr || graphics_mode) return;
     int x = cursor_x >= cols ? cols - 1 : cursor_x;
     int y = cursor_y >= rows ? rows - 1 : cursor_y;
     uint32_t *pixels = (uint32_t *)(fb_addr + (uint64_t)(y * 16 + 15) * fb_pitch + (uint64_t)x * 8 * 4);
@@ -77,7 +78,7 @@ static void clear_grid(void) {
     }
     cursor_x = 0;
     cursor_y = 0;
-    if (fb_addr) {
+    if (fb_addr && !graphics_mode) {
         for (uint32_t y = 0; y < fb_height; y++) {
             uint32_t *pixels = (uint32_t *)(fb_addr + (uint64_t)y * fb_pitch);
             for (uint32_t x = 0; x < fb_width; x++) pixels[x] = bg_color;
@@ -248,6 +249,91 @@ void console_putc(char c) {
 void console_write(const char *s, size_t n) {
     serial_write(s, n);
     for (size_t i = 0; i < n; i++) console_putc(s[i]);
+}
+int console_fb_info(struct fb_info *info) {
+    if (!fb_addr) return -ENODEV;
+    info->width = fb_width;
+    info->height = fb_height;
+    info->pitch = fb_pitch;
+    info->bpp = fb_bpp;
+    return 0;
+}
+uint64_t console_fb_size(void) {
+    if (!fb_addr) return 0;
+    return (uint64_t)fb_pitch * fb_height;
+}
+int console_fb_graphics(void) { return graphics_mode; }
+int console_fb_set_graphics(int enabled) {
+    if (enabled != 0 && enabled != 1) return -EINVAL;
+    if (!fb_addr) return -ENODEV;
+    if (enabled) {
+        graphics_mode = 1;
+        return 0;
+    }
+    graphics_mode = 0;
+    input_head = input_tail;
+    line_length = 0;
+    eof_pending = 0;
+    for (uint32_t y = 0; y < fb_height; y++) {
+        uint32_t *pixels = (uint32_t *)(fb_addr + (uint64_t)y * fb_pitch);
+        for (uint32_t x = 0; x < fb_width; x++) pixels[x] = bg_color;
+    }
+    redraw_all();
+    return 0;
+}
+int console_fb_blit(const struct fb_blit *blit) {
+    if (!fb_addr) return -ENODEV;
+    if (blit->width == 0 || blit->height == 0) return 0;
+    if (blit->width > 32768 || blit->height > 32768 || blit->src_pitch > 16777216)
+        return -EINVAL;
+    if ((uint64_t)blit->src_pitch < (uint64_t)blit->width * 4) return -EINVAL;
+    int64_t dst_x0 = blit->x < 0 ? 0 : blit->x;
+    int64_t dst_y0 = blit->y < 0 ? 0 : blit->y;
+    int64_t dst_x1 = (int64_t)blit->x + blit->width;
+    int64_t dst_y1 = (int64_t)blit->y + blit->height;
+    if (dst_x1 > (int64_t)fb_width) dst_x1 = fb_width;
+    if (dst_y1 > (int64_t)fb_height) dst_y1 = fb_height;
+    if (dst_x1 <= dst_x0 || dst_y1 <= dst_y0) return 0;
+    uint32_t clip_width = (uint32_t)(dst_x1 - dst_x0);
+    uint32_t clip_height = (uint32_t)(dst_y1 - dst_y0);
+    uint64_t src_x0 = (uint64_t)(dst_x0 - blit->x);
+    uint64_t src_y0 = (uint64_t)(dst_y0 - blit->y);
+    size_t row_bytes = (size_t)clip_width * 4;
+    const uint8_t *src = (const uint8_t *)blit->pixels;
+    for (uint32_t row = 0; row < clip_height; row++) {
+        const uint8_t *src_row = src + (src_y0 + row) * blit->src_pitch + src_x0 * 4;
+        if (!user_ptr_valid(src_row, row_bytes, 0)) return -EFAULT;
+    }
+    uint8_t *row_buffer = kmalloc(row_bytes);
+    if (!row_buffer) return -ENOMEM;
+    for (uint32_t row = 0; row < clip_height; row++) {
+        const uint8_t *src_row = src + (src_y0 + row) * blit->src_pitch + src_x0 * 4;
+        if (copy_from_user(row_buffer, src_row, row_bytes) != 0) {
+            kfree(row_buffer);
+            return -EFAULT;
+        }
+        uint8_t *dst_row = (uint8_t *)(fb_addr + (uint64_t)(dst_y0 + row) * fb_pitch +
+                                       (uint64_t)dst_x0 * 4);
+        memcpy(dst_row, row_buffer, row_bytes);
+    }
+    kfree(row_buffer);
+    return 0;
+}
+int console_fb_read(uint64_t offset, void *buf, size_t len) {
+    if (!fb_addr) return -ENODEV;
+    uint64_t total = console_fb_size();
+    if (offset >= total) return 0;
+    if (len > total - offset) len = (size_t)(total - offset);
+    if (copy_to_user(buf, (const void *)(fb_addr + offset), len) != 0) return -EFAULT;
+    return (int)len;
+}
+int console_fb_write(uint64_t offset, const void *buf, size_t len) {
+    if (!fb_addr) return -ENODEV;
+    uint64_t total = console_fb_size();
+    if (offset >= total) return -ENOSPC;
+    if (len > total - offset) len = (size_t)(total - offset);
+    if (copy_from_user((void *)(fb_addr + offset), buf, len) != 0) return -EFAULT;
+    return (int)len;
 }
 static void queue_byte(uint8_t c) {
     size_t next = (input_tail + 1) % sizeof(input_queue);

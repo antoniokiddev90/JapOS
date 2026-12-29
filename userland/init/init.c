@@ -178,6 +178,46 @@ static int find_account(const char *name, struct account *account) {
     fclose(file);
     return found;
 }
+
+static int member_list_contains(const char *members, const char *name) {
+    size_t name_len = strlen(name);
+    const char *p = members;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == name_len && strncmp(p, name, len) == 0) return 1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+static void load_supplementary_groups(const char *username) {
+    gid_t groups[16];
+    int count = 0;
+    FILE *file = fopen("/etc/group", "r");
+    if (!file) return;
+    char line[512];
+    while (count < 16 && fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *fields[4];
+        int field_count = 0;
+        char *save = line;
+        for (char *p = line; ; p++) {
+            if (*p == ':' || *p == 0) {
+                int last = *p == 0;
+                *p = 0;
+                if (field_count < 4) fields[field_count++] = save;
+                if (last) break;
+                save = p + 1;
+            }
+        }
+        if (field_count >= 4 && member_list_contains(fields[3], username)) {
+            groups[count++] = (gid_t)atoi(fields[2]);
+        }
+    }
+    fclose(file);
+    setgroups((size_t)count, groups);
+}
 static void reap_zombies(void) {
     int status;
     while (waitpid(-1, &status, WNOHANG) > 0) {
@@ -243,6 +283,7 @@ int main(int argc, char **argv) {
         if (pid == 0) {
             signal(SIGINT, SIG_DFL);
             signal(SIGCHLD, SIG_DFL);
+            load_supplementary_groups(account.name);
             setgid(account.gid);
             setuid(account.uid);
             setenv("HOME", account.home, 1);

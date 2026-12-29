@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Image Viewer
+Comment=View PNG and JPEG images
+Exec=/usr/apps/image_viewer
+Icon=image_viewer
+Type=Application
+Categories=Graphics;Viewer;

@@ -1,2 +1,3 @@
 root:x:0:
+video:x:44:root,user
 user:x:1000:

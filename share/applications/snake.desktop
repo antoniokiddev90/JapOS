@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Snake
+Comment=Classic snake game
+Exec=/usr/apps/snake
+Icon=snake
+Type=Application
+Categories=Game;ArcadeGame;

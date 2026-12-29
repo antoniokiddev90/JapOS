@@ -53,6 +53,8 @@ static struct task *task_alloc(const char *name, int priority) {
         task->gid = current_task->gid;
         task->euid = current_task->euid;
         task->egid = current_task->egid;
+        task->ngroups = current_task->ngroups;
+        memcpy(task->groups, current_task->groups, sizeof(task->groups));
     }
     strncpy(task->name, name, sizeof(task->name) - 1);
     memcpy(task->fxstate, default_fxstate, sizeof(task->fxstate));
@@ -232,6 +234,8 @@ int task_fork(regs_t *regs) {
     child->gid = parent->gid;
     child->euid = parent->euid;
     child->egid = parent->egid;
+    child->ngroups = parent->ngroups;
+    memcpy(child->groups, parent->groups, sizeof(child->groups));
     child->pgid = parent->pgid;
     child->blocked = parent->blocked;
     memcpy(child->handlers, parent->handlers, sizeof(child->handlers));
@@ -257,6 +261,13 @@ void signal_send(struct task *task, int sig) {
     if (sig == SIGKILL && task->state == TASK_STOPPED) task->state = TASK_READY;
     task->pending |= 1ULL << sig;
     if (task->state == TASK_BLOCKED) task->state = TASK_READY;
+}
+int signal_interrupt_pending(struct task *task) {
+    if (!task) return 0;
+    uint64_t pending = task->pending & ~task->blocked;
+    if (task->handlers[SIGCHLD] <= 1) pending &= ~(1ULL << SIGCHLD);
+    if (task->handlers[SIGCONT] <= 1) pending &= ~(1ULL << SIGCONT);
+    return pending != 0;
 }
 void signal_deliver(regs_t *regs) {
     struct task *task = current_task;
@@ -347,4 +358,13 @@ int strncpy_from_user(char *dst, const char *src, size_t max) {
     }
     dst[max - 1] = 0;
     return -ENAMETOOLONG;
+}
+
+int task_in_group(struct task *task, uint32_t gid) {
+    if (!task) return 0;
+    if (task->egid == gid || task->gid == gid) return 1;
+    for (int i = 0; i < task->ngroups && i < MAX_GROUPS; i++) {
+        if (task->groups[i] == gid) return 1;
+    }
+    return 0;
 }

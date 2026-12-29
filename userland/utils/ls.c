@@ -14,7 +14,9 @@ static void mode_string(unsigned int mode, char *out) {
              S_ISBLK(mode) ? 'b' : S_ISFIFO(mode) ? 'p' : '-';
     const char *letters = "rwxrwxrwx";
     for (int i = 0; i < 9; i++) out[1 + i] = mode & (0400 >> i) ? letters[i] : '-';
-    if (mode & 01000) out[9] = 't';
+    if (mode & 04000) out[3] = mode & 0100 ? 's' : 'S';
+    if (mode & 02000) out[6] = mode & 0010 ? 's' : 'S';
+    if (mode & 01000) out[9] = mode & 0001 ? 't' : 'T';
     out[10] = 0;
 }
 static int list_path(const char *path, int long_format, int all) {

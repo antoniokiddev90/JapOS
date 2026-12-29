@@ -2,7 +2,7 @@
 #include "net.h"
 
 void syscall_init(void) {
-    kprintf("syscall: int 0x80 interface ready, 90 calls implemented\n");
+    kprintf("syscall: int 0x80 interface ready, 98 calls implemented\n");
 }
 static struct file *get_file(int fd) {
     if (fd < 0 || fd >= MAX_FDS) return NULL;
@@ -101,7 +101,8 @@ static int64_t sys_fstat(regs_t *regs) {
 static int64_t sys_lseek(regs_t *regs) {
     struct file *f = get_file((int)regs->rdi);
     if (!f) return -EBADF;
-    if (S_ISFIFO(f->inode->mode) || S_ISCHR(f->inode->mode) || S_ISSOCK(f->inode->mode))
+    if (S_ISFIFO(f->inode->mode) || S_ISSOCK(f->inode->mode) ||
+        (S_ISCHR(f->inode->mode) && !devfs_is_fb(f)))
         return -ESPIPE;
     int64_t offset = (int64_t)regs->rsi;
     int64_t base = regs->rdx == SEEK_SET ? 0 : regs->rdx == SEEK_CUR ? (int64_t)f->offset :
@@ -202,6 +203,8 @@ static int64_t sys_ioctl(regs_t *regs) {
     struct file *f = get_file((int)regs->rdi);
     if (!f) return -EBADF;
     uint64_t request = regs->rsi;
+    if (request >= FBIOGET_INFO && request <= FBIO_SET_GRAPHICS)
+        return devfs_fb_ioctl(f, request, (void *)regs->rdx);
     if (request >= 0x8910 && request <= 0x89ff) {
         struct ifreq data;
         if (copy_from_user(&data, (void *)regs->rdx, sizeof(data)) != 0) return -EFAULT;
@@ -404,7 +407,7 @@ static int64_t sys_wait4(regs_t *regs) {
             return stopped->pid;
         }
         if (options & 1) return 0;
-        if (current_task->pending & ~current_task->blocked & ~(1ULL << SIGCHLD)) return -EINTR;
+        if (signal_interrupt_pending(current_task) & ~(1ULL << SIGCHLD)) return -EINTR;
         current_task->state = TASK_BLOCKED;
         schedule();
     }
@@ -780,7 +783,7 @@ static int64_t sys_poll(regs_t *regs) {
             kfree(fds);
             return ready;
         }
-        if (current_task->pending & ~current_task->blocked) {
+        if (signal_interrupt_pending(current_task)) {
             kfree(fds);
             return -EINTR;
         }
@@ -866,7 +869,7 @@ static int64_t sys_select(regs_t *regs) {
                 kfree(except_set);
                 return result;
             }
-            if (current_task->pending & ~current_task->blocked) {
+            if (signal_interrupt_pending(current_task)) {
                 kfree(read_result);
                 kfree(write_result);
                 kfree(except_result);
@@ -888,6 +891,108 @@ fault:
     kfree(write_set);
     kfree(except_set);
     return -EFAULT;
+}
+
+static int64_t sys_ipc_create(regs_t *regs) {
+    char name[64];
+    if (strncpy_from_user(name, (const char *)regs->rdi, sizeof(name)) < 0) return -EFAULT;
+    struct file *f = NULL;
+    int result = ipc_create_service(name, (int)regs->rsi, &f);
+    if (result != 0) return result;
+    int fd = alloc_fd(f);
+    if (fd < 0) file_put(f);
+    return fd;
+}
+static int64_t sys_ipc_connect(regs_t *regs) {
+    char name[64];
+    if (strncpy_from_user(name, (const char *)regs->rdi, sizeof(name)) < 0) return -EFAULT;
+    struct file *f = NULL;
+    int result = ipc_connect_service(name, (int)regs->rsi, &f);
+    if (result != 0) return result;
+    int fd = alloc_fd(f);
+    if (fd < 0) file_put(f);
+    return fd;
+}
+static int64_t sys_ipc_accept(regs_t *regs) {
+    struct file *listen_file = get_file((int)regs->rdi);
+    if (!listen_file) return -EBADF;
+    struct file *f = NULL;
+    int result = ipc_accept_connection(listen_file, (int)regs->rsi, &f);
+    if (result != 0) return result;
+    int fd = alloc_fd(f);
+    if (fd < 0) file_put(f);
+    return fd;
+}
+static int64_t sys_ipc_pair(regs_t *regs) {
+    struct file *first = NULL, *second = NULL;
+    int result = ipc_create_pair((int)regs->rsi, &first, &second);
+    if (result != 0) return result;
+    int first_fd = alloc_fd(first);
+    int second_fd = first_fd >= 0 ? alloc_fd(second) : -EMFILE;
+    if (first_fd < 0 || second_fd < 0) {
+        if (first_fd >= 0) {
+            current_task->fds[first_fd] = NULL;
+            file_put(first);
+        }
+        file_put(second);
+        return -EMFILE;
+    }
+    int fds[2] = { first_fd, second_fd };
+    if (copy_to_user((void *)regs->rdi, fds, sizeof(fds)) != 0) return -EFAULT;
+    return 0;
+}
+static int64_t sys_ipc_send(regs_t *regs) {
+    struct file *f = get_file((int)regs->rdi);
+    if (!f) return -EBADF;
+    if (!ipc_is_endpoint(f)) return -EINVAL;
+    if (regs->rdx > 16384) return -EMSGSIZE;
+    uint8_t *buffer = kmalloc(regs->rdx ? regs->rdx : 1);
+    if (!buffer) return -ENOMEM;
+    if (regs->rdx && copy_from_user(buffer, (void *)regs->rsi, regs->rdx) != 0) {
+        kfree(buffer);
+        return -EFAULT;
+    }
+    int result = ipc_send_message(f, buffer, regs->rdx, (int)regs->r10);
+    kfree(buffer);
+    return result;
+}
+static int64_t sys_ipc_recv(regs_t *regs) {
+    struct file *f = get_file((int)regs->rdi);
+    if (!f) return -EBADF;
+    if (!ipc_is_endpoint(f)) return -EINVAL;
+    if (touch_user_write((void *)regs->rsi, regs->rdx) != 0) return -EFAULT;
+    uint8_t *buffer = kmalloc(regs->rdx ? regs->rdx : 1);
+    if (!buffer) return -ENOMEM;
+    int sender_pid = 0;
+    int result = ipc_recv_message(f, buffer, regs->rdx, (int)regs->r10, &sender_pid);
+    if (result > 0 && copy_to_user((void *)regs->rsi, buffer, (size_t)result) != 0)
+        result = -EFAULT;
+    if (result >= 0 && regs->r8 &&
+        copy_to_user((void *)regs->r8, &sender_pid, sizeof(sender_pid)) != 0)
+        result = -EFAULT;
+    kfree(buffer);
+    return result;
+}
+static int64_t sys_getgroups(regs_t *regs) {
+    int capacity = (int)regs->rdi;
+    if (capacity < 0) return -EINVAL;
+    if (capacity == 0) return current_task->ngroups;
+    int count = capacity < current_task->ngroups ? capacity : current_task->ngroups;
+    if (count && copy_to_user((void *)regs->rsi, current_task->groups,
+                              (size_t)count * sizeof(uint32_t)) != 0) return -EFAULT;
+    return count;
+}
+static int64_t sys_setgroups(regs_t *regs) {
+    if (current_task->euid != 0) return -EPERM;
+    int count = (int)regs->rdi;
+    if (count < 0 || count > MAX_GROUPS) return -EINVAL;
+    uint32_t groups[MAX_GROUPS];
+    memset(groups, 0, sizeof(groups));
+    if (count && copy_from_user(groups, (void *)regs->rsi,
+                                (size_t)count * sizeof(uint32_t)) != 0) return -EFAULT;
+    memcpy(current_task->groups, groups, sizeof(groups));
+    current_task->ngroups = count;
+    return 0;
 }
 void syscall_dispatch(regs_t *regs) {
     int64_t result;
@@ -1109,6 +1214,8 @@ void syscall_dispatch(regs_t *regs) {
         break;
     }
     case 110: result = current_task->ppid; break;
+    case 115: result = sys_getgroups(regs); break;
+    case 116: result = sys_setgroups(regs); break;
     case 112:
         current_task->pgid = current_task->pid;
         result = current_task->pgid;
@@ -1181,6 +1288,12 @@ void syscall_dispatch(regs_t *regs) {
         result = (int64_t)old_brk;
         break;
     }
+    case 500: result = sys_ipc_create(regs); break;
+    case 501: result = sys_ipc_connect(regs); break;
+    case 502: result = sys_ipc_accept(regs); break;
+    case 503: result = sys_ipc_pair(regs); break;
+    case 504: result = sys_ipc_send(regs); break;
+    case 505: result = sys_ipc_recv(regs); break;
     default:
         kprintf("unknown syscall %lu from pid %d\n", regs->rax, current_task->pid);
         result = -ENOSYS;

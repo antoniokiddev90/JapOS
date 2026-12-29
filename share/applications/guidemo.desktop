@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=GUI Demo
+Comment=libgui drawing, widgets and events demo
+Exec=/bin/guidemo
+Icon=settings
+Type=Application
+Categories=Development;

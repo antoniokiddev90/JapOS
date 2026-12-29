@@ -243,6 +243,8 @@ int setuid(uid_t uid) { return (int)SYS1(105, uid); }
 int setgid(gid_t gid) { return (int)SYS1(106, gid); }
 uid_t geteuid(void) { return (uid_t)SYS1(107, 0); }
 gid_t getegid(void) { return (gid_t)SYS1(108, 0); }
+int getgroups(int size, gid_t list[]) { return (int)SYS2(115, size, list); }
+int setgroups(size_t size, const gid_t *list) { return (int)SYS2(116, size, list); }
 int setpgid(pid_t pid, pid_t pgid) { return (int)SYS2(109, pid, pgid); }
 pid_t getppid(void) { return (pid_t)SYS1(110, 0); }
 pid_t setsid(void) { return (pid_t)SYS1(112, 0); }

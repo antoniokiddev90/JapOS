@@ -1,6 +1,6 @@
 #include "kernel.h"
 
-enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK };
+enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK, DEV_MOUSE, DEV_FB };
 struct dev_private {
     int kind;
     struct blkdev *blk;
@@ -19,7 +19,8 @@ static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint
     inode->dev_id = 3;
     inode->ino = 200000 + (uint64_t)kind * 100 + (blk ? (uint64_t)(blk->name[2] - 'a') : 0);
     inode->uid = 0;
-    inode->gid = 0;
+    inode->gid = kind == DEV_MOUSE || kind == DEV_FB ? VIDEO_GID : 0;
+    if (kind == DEV_FB) inode->size = console_fb_size();
     if (blk) inode->size = blk->sectors * blk->sector_size - partition_offset;
     return inode;
 }
@@ -42,6 +43,13 @@ static int dev_read(struct file *f, void *buf, size_t len) {
         }
         if (count == 0 && !(f->flags & O_NONBLOCK)) return console_read(buf, len, 0);
         return count ? (int)count : -EAGAIN;
+    }
+    case DEV_MOUSE:
+        return mouse_read(buf, len, (f->flags & O_NONBLOCK) != 0);
+    case DEV_FB: {
+        int result = console_fb_read(f->offset, buf, len);
+        if (result > 0) f->offset += (uint64_t)result;
+        return result;
     }
     case DEV_NULL:
         return 0;
@@ -73,6 +81,13 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
     case DEV_SERIAL:
         serial_write(buf, len);
         return (int)len;
+    case DEV_MOUSE:
+        return -EINVAL;
+    case DEV_FB: {
+        int result = console_fb_write(f->offset, buf, len);
+        if (result > 0) f->offset += (uint64_t)result;
+        return result;
+    }
     case DEV_RANDOM:
         random_mix(buf, len);
         return (int)len;
@@ -93,7 +108,8 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
 }
 static const struct { const char *name; int kind; } dev_entries[] = {
     { "tty", DEV_TTY }, { "console", DEV_TTY }, { "null", DEV_NULL }, { "zero", DEV_ZERO },
-    { "random", DEV_RANDOM }, { "urandom", DEV_RANDOM }, { "kbd", DEV_KBD }, { "ttyS0", DEV_SERIAL }
+    { "random", DEV_RANDOM }, { "urandom", DEV_RANDOM }, { "kbd", DEV_KBD }, { "ttyS0", DEV_SERIAL },
+    { "mouse", DEV_MOUSE }, { "fb0", DEV_FB }
 };
 static int dev_readdir(struct file *f, uint64_t index, char *name, uint64_t *ino, uint8_t *type) {
     if (index == 0 || index == 1) {
@@ -138,7 +154,8 @@ static struct inode *dev_lookup(struct inode *dir, const char *name) {
     }
     for (size_t i = 0; i < sizeof(dev_entries) / sizeof(dev_entries[0]); i++) {
         if (strcmp(name, dev_entries[i].name) == 0) {
-            return dev_inode(S_IFCHR | 0666, dev_entries[i].kind, NULL, 0);
+            uint32_t mode = dev_entries[i].kind == DEV_MOUSE || dev_entries[i].kind == DEV_FB ? 0660 : 0666;
+            return dev_inode(S_IFCHR | mode, dev_entries[i].kind, NULL, 0);
         }
     }
     struct blkdev *blk = blkdev_find(name);
@@ -159,12 +176,39 @@ static struct inode *dev_lookup(struct inode *dir, const char *name) {
     }
     return NULL;
 }
+int devfs_is_fb(struct file *f) {
+    if (!f || !f->inode || f->inode->ops != &devfs_ops || !f->inode->private) return 0;
+    struct dev_private *priv = f->inode->private;
+    return priv->kind == DEV_FB;
+}
+int devfs_fb_ioctl(struct file *f, uint64_t request, void *arg) {
+    if (!devfs_is_fb(f)) return -EINVAL;
+    if (request == FBIOGET_INFO) {
+        struct fb_info info;
+        int result = console_fb_info(&info);
+        if (result != 0) return result;
+        return copy_to_user(arg, &info, sizeof(info)) == 0 ? 0 : -EFAULT;
+    }
+    if (request == FBIO_BLIT) {
+        struct fb_blit blit;
+        if (copy_from_user(&blit, arg, sizeof(blit)) != 0) return -EFAULT;
+        return console_fb_blit(&blit);
+    }
+    if (request == FBIO_SET_GRAPHICS) {
+        int enabled = 0;
+        if (copy_from_user(&enabled, arg, sizeof(enabled)) != 0) return -EFAULT;
+        return console_fb_set_graphics(enabled);
+    }
+    return -EINVAL;
+}
 static int dev_poll(struct file *f, int events) {
     struct dev_private *priv = f->inode->private;
     int result = 0;
     if (events & 0x001) {
         if (priv->kind == DEV_TTY || priv->kind == DEV_KBD) {
             if (console_input_ready()) result |= 0x001;
+        } else if (priv->kind == DEV_MOUSE) {
+            if (mouse_poll_ready()) result |= 0x001;
         } else result |= 0x001;
     }
     if (events & 0x004) result |= 0x004;

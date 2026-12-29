@@ -24,7 +24,15 @@ int main(void) {
     char user[64], group[64];
     lookup("/etc/passwd", getuid(), user, sizeof(user));
     lookup("/etc/group", getgid(), group, sizeof(group));
-    printf("uid=%d(%s) gid=%d(%s) euid=%d egid=%d\n",
+    printf("uid=%d(%s) gid=%d(%s) euid=%d egid=%d groups=",
            getuid(), user, getgid(), group, geteuid(), getegid());
+    gid_t groups[16];
+    int count = getgroups(16, groups);
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        lookup("/etc/group", groups[i], name, sizeof(name));
+        printf("%s%d(%s)", i ? "," : "", groups[i], name);
+    }
+    printf("\n");
     return 0;
 }

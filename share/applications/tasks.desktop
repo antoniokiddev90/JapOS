@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Tasks
+Comment=View running processes and system load
+Exec=/usr/apps/tasks
+Icon=tasks
+Type=Application
+Categories=System;Monitor;

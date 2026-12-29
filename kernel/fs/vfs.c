@@ -57,7 +57,7 @@ int vfs_access_check(struct inode *inode, int want) {
     if (!current_task || current_task->euid == 0) return 0;
     int shift = 0;
     if (current_task->euid == inode->uid) shift = 6;
-    else if (current_task->egid == inode->gid) shift = 3;
+    else if (task_in_group(current_task, inode->gid)) shift = 3;
     int granted = (inode->mode >> shift) & 7;
     return (granted & want) == want ? 0 : -EACCES;
 }
@@ -400,7 +400,7 @@ int vfs_open(const char *path, int flags, uint32_t mode, struct file **out) {
         return -ENOTDIR;
     }
     int want = access == O_RDONLY ? 4 : access == O_WRONLY ? 2 : 6;
-    if (!S_ISCHR(inode->mode) && !S_ISBLK(inode->mode) && vfs_access_check(inode, want) != 0) {
+    if (vfs_access_check(inode, want) != 0) {
         inode_put(inode);
         return -EACCES;
     }

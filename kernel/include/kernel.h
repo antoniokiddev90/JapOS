@@ -13,6 +13,8 @@
 #define USER_STACK_LIMIT 0x8007F00000ULL
 #define USER_SIGTRAMP 0x8009000000ULL
 #define MAX_FDS 64
+#define MAX_GROUPS 16
+#define VIDEO_GID 44
 #define MAX_TASKS 256
 #define SIG_COUNT 32
 #define SIGINT 2
@@ -176,6 +178,24 @@ struct winsize {
     uint16_t ws_ypixel;
 };
 
+#define FBIOGET_INFO 0x4600
+#define FBIO_BLIT 0x4601
+#define FBIO_SET_GRAPHICS 0x4602
+struct fb_info {
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t bpp;
+};
+struct fb_blit {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t src_pitch;
+    const void *pixels;
+};
+
 struct sigaction {
     uint64_t sa_handler;
     uint64_t sa_mask;
@@ -266,6 +286,13 @@ void console_set_raw(int raw);
 void console_set_echo(int echo);
 int console_is_raw(void);
 int console_echo_enabled(void);
+int console_fb_info(struct fb_info *info);
+uint64_t console_fb_size(void);
+int console_fb_blit(const struct fb_blit *blit);
+int console_fb_set_graphics(int enabled);
+int console_fb_graphics(void);
+int console_fb_read(uint64_t offset, void *buf, size_t len);
+int console_fb_write(uint64_t offset, const void *buf, size_t len);
 extern volatile int console_fg_pid;
 int kprintf(const char *fmt, ...);
 int kvprintf(const char *fmt, va_list ap);
@@ -282,6 +309,29 @@ void pic_mask(uint8_t irq);
 void pit_init(uint32_t hz);
 void keyboard_init(void);
 void keyboard_irq(void);
+struct mouse_event {
+    int32_t x;
+    int32_t y;
+    int32_t dx;
+    int32_t dy;
+    uint32_t buttons;
+    int32_t wheel;
+    uint64_t time_ms;
+};
+void mouse_init(void);
+void mouse_irq(void);
+int mouse_read(void *buf, size_t len, int nonblock);
+int mouse_poll_ready(void);
+int mouse_present(void);
+struct file;
+int ipc_create_service(const char *name, int flags, struct file **out);
+int ipc_connect_service(const char *name, int flags, struct file **out);
+int ipc_accept_connection(struct file *listen_file, int flags, struct file **out);
+int ipc_create_pair(int flags, struct file **first, struct file **second);
+int ipc_send_message(struct file *f, const void *buf, size_t len, int flags);
+int ipc_recv_message(struct file *f, void *buf, size_t len, int flags, int *sender_pid);
+int ipc_is_endpoint(struct file *f);
+void ipc_format_proc(char *buf, size_t size);
 void serial_irq(void);
 void interrupt_dispatch(regs_t *regs);
 extern volatile uint64_t tick_count;
@@ -439,6 +489,8 @@ struct inode *ramfs_create_root(void);
 int ramfs_load_tar(struct inode *root, uint64_t start, uint64_t end);
 struct inode *procfs_create_root(void);
 struct inode *devfs_create_root(void);
+int devfs_is_fb(struct file *f);
+int devfs_fb_ioctl(struct file *f, uint64_t request, void *arg);
 struct inode *ext2_mount(struct blkdev *dev);
 int ext2_umount(struct inode *root);
 void vfs_list_mounts(char *buf, size_t size);
@@ -465,6 +517,8 @@ struct task {
     struct file *fds[MAX_FDS];
     char cwd[256];
     uint32_t uid, gid, euid, egid;
+    uint32_t groups[MAX_GROUPS];
+    int ngroups;
     uint64_t pending;
     uint64_t blocked;
     uint64_t handlers[SIG_COUNT];
@@ -491,6 +545,7 @@ void sched_init(void);
 struct task *task_create_kernel(const char *name, void (*func)(void *), void *arg, int priority);
 struct task *task_create_user(const char *name, struct address_space *as, uint64_t rip, uint64_t rsp);
 struct task *task_find(int pid);
+int task_in_group(struct task *task, uint32_t gid);
 void schedule(void);
 void task_yield(void);
 void task_block(void);
@@ -500,6 +555,7 @@ int task_fork(regs_t *regs);
 int task_execve(const char *path, char *const argv[], char *const envp[], regs_t *regs);
 int elf_load(struct address_space *as, struct file *f, uint64_t *entry_out, uint64_t *brk_out);
 void signal_send(struct task *task, int sig);
+int signal_interrupt_pending(struct task *task);
 void signal_deliver(regs_t *regs);
 void timer_tick(void);
 void switch_context(uint64_t *old_rsp, uint64_t new_rsp);

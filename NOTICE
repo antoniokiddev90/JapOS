@@ -53,3 +53,23 @@ adds its own driver in userland/utils/cc.c, documentation in
 userland/chibicc/README.md and userland/chibicc/ASSEMBLY.md, samples in
 userland/chibicc/samples, and libc support in userland/libc. Those
 JapOS additions are licensed under the MIT License.
+
+stb_image
+---------
+Copyright (c) 2017 Sean Barrett
+
+JapOS includes stb_image 2.34 in userland/stb/stb_image.h, a
+single-header image loader used to decode PNG icons and JPEG
+wallpapers. stb_image is dual licensed under the MIT License or as
+public domain (Unlicense), at the user's choice. JapOS uses stb_image
+under the MIT License. The complete upstream license text is preserved
+at the end of userland/stb/stb_image.h.
+
+Upstream: https://github.com/nothings/stb
+Commit: 21866938dc8288aec83f31bb02e655a0d3847cd7
+SHA-256: dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020
+
+The vendored upstream header is unmodified. JapOS adds its own
+documentation in userland/stb/README.md and selects configuration
+through the header's own defines at the include site. Those JapOS
+additions are licensed under the MIT License.

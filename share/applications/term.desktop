@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Terminal
+Comment=JapOS command line shell
+Exec=/usr/apps/term
+Icon=term
+Type=Application
+Categories=System;TerminalEmulator;
