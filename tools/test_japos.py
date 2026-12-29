@@ -259,6 +259,66 @@ def background_pid(output):
     return int(match.group(1))
 
 
+def guest_write(session, path, lines):
+    for index, line in enumerate(lines):
+        redirect = ">" if index == 0 else ">>"
+        session.command("echo '%s' %s %s" % (line, redirect, path))
+
+
+def toolchain_hello(session, directory, tag):
+    source = directory + "/hello-" + tag + ".c"
+    binary = directory + "/hello-" + tag
+    guest_write(session, source, [
+        "#include <stdio.h>",
+        'int main(void) { printf("hello, JapOS %d\\n", 42); return 7; }',
+    ])
+    session.command("cc %s -o %s" % (source, binary), timeout=90)
+    output = session.command("%s; echo hello-exit=$?" % binary)
+    if "hello, JapOS 42" not in output or "hello-exit=7" not in output:
+        raise AssertionError("toolchain hello failed: %r" % output)
+
+
+def toolchain_tests(session):
+    output = session.command("ls /bin")
+    for name in ["cc", "chibicc", "as", "ld"]:
+        if name not in output.split():
+            raise AssertionError("/bin missing toolchain program %r" % name)
+    session.command("as --version", "JapOS as 1.0")
+    session.command("ld --version", "JapOS ld 1.0")
+    output = session.command("ls /usr/lib")
+    for name in ["crt0.o", "libc.a"]:
+        if name not in output.split():
+            raise AssertionError("/usr/lib missing %r" % name)
+    session.command("ls /usr/include", "stdio.h")
+    toolchain_hello(session, "/tmp", "first")
+    guest_write(session, "/tmp/add.c", [
+        "int add(int a, int b) { return a + b; }",
+    ])
+    guest_write(session, "/tmp/main.c", [
+        "#include <stdio.h>",
+        "int add(int a, int b);",
+        'int main(void) { printf("multi-file %d\\n", add(20, 22)); return 0; }',
+    ])
+    session.command("cc /tmp/main.c /tmp/add.c -o /tmp/multi-prog", timeout=90)
+    session.command("/tmp/multi-prog", "multi-file 42")
+    session.command("cc -c /tmp/add.c -o /tmp/add-object.o", timeout=90)
+    session.command("ls -l /tmp/add-object.o", "add-object.o")
+    session.command("cc -S /tmp/hello-first.c -o /tmp/hello-first.s", timeout=90)
+    session.command("grep main /tmp/hello-first.s", "main")
+    guest_write(session, "/tmp/bad.c", [
+        "int missing_fn(void);",
+        "int main(void) { return missing_fn(); }",
+    ])
+    output = session.command("cc /tmp/bad.c -o /tmp/badprog; echo bad-cc-exit=$?",
+                             timeout=90)
+    if "undefined symbol missing_fn" not in output:
+        raise AssertionError("undefined symbol error missing: %r" % output)
+    if "bad-cc-exit=0" in output:
+        raise AssertionError("cc succeeded despite undefined symbol: %r" % output)
+    session.command("test -e /tmp/badprog || echo absent-$?", "absent-1")
+    print("TOOLCHAIN TESTS PASSED")
+
+
 def first_boot(services):
     session = Session("first")
     try:
@@ -373,6 +433,7 @@ def first_boot(services):
         session.send("\x11")
         session.read_until("japos> ")
         session.command("cat /tmp/edit.txt", "edited-text")
+        toolchain_tests(session)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")
         session.command("echo ext2-write-works > /mnt/written.txt")
@@ -430,6 +491,8 @@ def second_boot(services):
                         services.https_port)
         session.command("cat /tmp/after-switch-https.txt", "https-works")
         session.command("ls -l /etc/ssl/certs", "ca-certificates.crt")
+        toolchain_hello(session, "/root", "installed")
+        print("INSTALLED TOOLCHAIN TESTS PASSED")
         session.command("echo after-switch-works > /root/after-switch.txt")
         session.command("cat /root/after-switch.txt", "after-switch-works")
         session.send("exit\n")
@@ -447,6 +510,7 @@ def host_verification():
         "root/after-switch.txt": "after-switch-works",
         "etc/rc": "switch-root /dev/sda /mnt",
         "etc/japos-installed": "root_device=/dev/sda",
+        "root/hello-installed.c": "hello, JapOS",
     }
     for path, expected in checks.items():
         result = subprocess.run(["debugfs", "-R", "cat " + path, DISK],

@@ -251,3 +251,31 @@ void __assert_fail(const char *expr, const char *file, int line) {
     fprintf(stderr, "assertion failed: %s at %s:%d\n", expr, file, line);
     abort();
 }
+
+int ffs(int value) {
+    if (!value) return 0;
+    int position = 1;
+    while (!(value & 1)) {
+        value >>= 1;
+        position++;
+    }
+    return position;
+}
+int ffsl(long value) {
+    if (!value) return 0;
+    int position = 1;
+    while (!(value & 1L)) {
+        value >>= 1;
+        position++;
+    }
+    return position;
+}
+int ffsll(long long value) {
+    if (!value) return 0;
+    int position = 1;
+    while (!(value & 1LL)) {
+        value >>= 1;
+        position++;
+    }
+    return position;
+}

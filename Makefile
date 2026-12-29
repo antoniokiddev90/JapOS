@@ -15,9 +15,13 @@ MBEDTLS_OBJ := $(patsubst %.c,build/%.o,$(MBEDTLS_C))
 MBEDTLS_HEADERS := $(shell find userland/mbedtls/include -name '*.h') userland/mbedtls/configs/japos_config.h
 MBEDTLS_CFLAGS := $(USER_CFLAGS) -Os -ffunction-sections -fdata-sections -Iuserland/mbedtls/include -Iuserland/mbedtls/library -Iuserland/mbedtls/configs -DMBEDTLS_CONFIG_FILE='"japos_config.h"'
 TLS_CFLAGS := $(USER_CFLAGS) -Iuserland/tls -Iuserland/mbedtls/include -Iuserland/mbedtls/configs -DMBEDTLS_CONFIG_FILE='"japos_config.h"'
+CHIBICC_C := $(wildcard userland/chibicc/*.c)
+CHIBICC_OBJ := $(patsubst %.c,build/%.o,$(CHIBICC_C))
+CHIBICC_HEADERS := userland/chibicc/chibicc.h $(wildcard userland/chibicc/include/*.h)
+CHIBICC_CFLAGS := $(USER_CFLAGS) -Wno-switch -Wno-sign-compare -Wno-missing-field-initializers
 UTIL_SRC := $(wildcard userland/utils/*.c)
 UTIL_BIN := $(patsubst userland/utils/%.c,build/bin/%,$(UTIL_SRC))
-USER_BIN := build/bin/init build/bin/shell build/bin/edit $(UTIL_BIN)
+USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
 LIBC_HEADERS := $(shell find userland/libc/include -name '*.h')
 QEMU_NET := -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56
@@ -70,6 +74,24 @@ build/tls/japos_tls.o: userland/tls/japos_tls.c userland/tls/japos_tls.h $(MBEDT
 	@mkdir -p $(dir $@)
 	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
+build/userland/chibicc/%.o: userland/chibicc/%.c $(CHIBICC_HEADERS) $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(CHIBICC_CFLAGS) -c $< -o $@
+
+build/bin/chibicc: $(CHIBICC_OBJ) build/crt0.o build/libc.a userland/linker.ld
+	@mkdir -p $(dir $@)
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o $(CHIBICC_OBJ) build/libc.a
+
+build/bin/as: userland/toolchain/as.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/toolchain
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/toolchain/as.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/toolchain/as.o build/libc.a
+
+build/bin/ld: userland/toolchain/ld.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/toolchain
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/toolchain/ld.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/toolchain/ld.o build/libc.a
+
 build/bin/init: userland/init/init.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/init.o
@@ -100,7 +122,7 @@ build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(L
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

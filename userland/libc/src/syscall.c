@@ -145,6 +145,52 @@ int execl(const char *path, const char *arg, ...) {
     va_end(ap);
     return execve(path, argv, environ);
 }
+int execvp(const char *file, char *const argv[]) {
+    if (strchr(file, '/')) return execve(file, argv, environ);
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/bin:/usr/bin";
+    int saved_errno = ENOENT;
+    const char *start = path;
+    for (;;) {
+        const char *colon = strchr(start, ':');
+        size_t dir_len = colon ? (size_t)(colon - start) : strlen(start);
+        char candidate[512];
+        size_t file_len = strlen(file);
+        if (dir_len == 0) {
+            if (file_len + 3 <= sizeof(candidate)) {
+                candidate[0] = '.';
+                candidate[1] = '/';
+                memcpy(candidate + 2, file, file_len + 1);
+                execve(candidate, argv, environ);
+                if (errno != ENOENT && errno != ENOTDIR) saved_errno = errno;
+            }
+        } else if (dir_len + 1 + file_len + 1 <= sizeof(candidate)) {
+            memcpy(candidate, start, dir_len);
+            candidate[dir_len] = '/';
+            memcpy(candidate + dir_len + 1, file, file_len + 1);
+            execve(candidate, argv, environ);
+            if (errno != ENOENT && errno != ENOTDIR) saved_errno = errno;
+        }
+        if (!colon) break;
+        start = colon + 1;
+    }
+    errno = saved_errno;
+    return -1;
+}
+int execlp(const char *file, const char *arg, ...) {
+    char *argv[64];
+    int count = 0;
+    va_list ap;
+    va_start(ap, arg);
+    argv[count++] = (char *)arg;
+    while (count < 63) {
+        char *next = va_arg(ap, char *);
+        argv[count++] = next;
+        if (!next) break;
+    }
+    va_end(ap);
+    return execvp(file, argv);
+}
 void _exit(int status) {
     SYS1(60, status);
     for (;;) {

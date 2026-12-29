@@ -20,6 +20,8 @@ pid_t fork(void);
 int execve(const char *path, char *const argv[], char *const envp[]);
 int execv(const char *path, char *const argv[]);
 int execl(const char *path, const char *arg, ...);
+int execvp(const char *file, char *const argv[]);
+int execlp(const char *file, const char *arg, ...);
 pid_t getpid(void);
 pid_t getppid(void);
 uid_t getuid(void);

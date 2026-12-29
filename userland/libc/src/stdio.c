@@ -50,14 +50,53 @@ FILE *fopen(const char *path, const char *mode) {
     stream->ungetc_char = -1;
     return stream;
 }
+static int memstream_sync(FILE *stream) {
+    if (stream->mem_len + 1 > stream->mem_cap) {
+        size_t next = stream->mem_cap ? stream->mem_cap : 256;
+        while (next < stream->mem_len + 1) next *= 2;
+        char *grown = realloc(stream->mem_buf, next);
+        if (!grown) return -1;
+        stream->mem_buf = grown;
+        stream->mem_cap = next;
+    }
+    stream->mem_buf[stream->mem_len] = 0;
+    *stream->mem_ptr = stream->mem_buf;
+    *stream->mem_size = stream->mem_len;
+    return 0;
+}
+FILE *open_memstream(char **ptr, size_t *size) {
+    if (!ptr || !size) {
+        errno = EINVAL;
+        return NULL;
+    }
+    FILE *stream = malloc(sizeof(FILE));
+    if (!stream) return NULL;
+    memset(stream, 0, sizeof(*stream));
+    stream->fd = -1;
+    stream->ungetc_char = -1;
+    stream->mem_ptr = ptr;
+    stream->mem_size = size;
+    if (memstream_sync(stream) < 0) {
+        free(stream->mem_buf);
+        free(stream);
+        return NULL;
+    }
+    return stream;
+}
 int fclose(FILE *stream) {
     if (!stream) return EOF;
+    if (stream->mem_ptr) {
+        int result = memstream_sync(stream);
+        free(stream);
+        return result == 0 ? 0 : EOF;
+    }
     int result = close(stream->fd);
     if (stream != stdin && stream != stdout && stream != stderr) free(stream);
     return result == 0 ? 0 : EOF;
 }
 int fflush(FILE *stream) {
-    (void)stream;
+    if (!stream) return 0;
+    if (stream->mem_ptr) return memstream_sync(stream);
     return 0;
 }
 size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
@@ -95,6 +134,24 @@ size_t fread(void *ptr, size_t size, size_t count, FILE *stream) {
 }
 size_t fwrite(const void *ptr, size_t size, size_t count, FILE *stream) {
     size_t total = size * count;
+    if (stream->mem_ptr) {
+        if (total > 0) {
+            if (stream->mem_len + total + 1 > stream->mem_cap) {
+                size_t next = stream->mem_cap ? stream->mem_cap : 256;
+                while (next < stream->mem_len + total + 1) next *= 2;
+                char *grown = realloc(stream->mem_buf, next);
+                if (!grown) {
+                    stream->error = 1;
+                    return 0;
+                }
+                stream->mem_buf = grown;
+                stream->mem_cap = next;
+            }
+            memcpy(stream->mem_buf + stream->mem_len, ptr, total);
+            stream->mem_len += total;
+        }
+        return count;
+    }
     const unsigned char *in = ptr;
     size_t done = 0;
     while (done < total) {
@@ -147,6 +204,17 @@ int puts(const char *s) {
     return putchar('\n');
 }
 int fseek(FILE *stream, long offset, int whence) {
+    if (stream->mem_ptr) {
+        long base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (long)stream->mem_len : (long)stream->mem_len;
+        long next = base + offset;
+        if (next < 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        stream->mem_len = (size_t)next;
+        stream->eof = 0;
+        return memstream_sync(stream);
+    }
     stream->buffer_pos = 0;
     stream->buffer_len = 0;
     stream->ungetc_char = -1;
@@ -154,6 +222,7 @@ int fseek(FILE *stream, long offset, int whence) {
     return lseek(stream->fd, offset, whence) < 0 ? -1 : 0;
 }
 long ftell(FILE *stream) {
+    if (stream->mem_ptr) return (long)stream->mem_len;
     off_t pos = lseek(stream->fd, 0, SEEK_CUR);
     if (pos < 0) return -1;
     return (long)pos - (long)(stream->buffer_len - stream->buffer_pos);

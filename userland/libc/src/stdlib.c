@@ -1,4 +1,7 @@
 #include <ctype.h>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,4 +244,52 @@ intmax_t strtoimax(const char *text, char **end, int base) {
 }
 uintmax_t strtoumax(const char *text, char **end, int base) {
     return strtoull(text, end, base);
+}
+
+static int fill_template(char *tmpl) {
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    static const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    unsigned char random_bytes[6];
+    if (getrandom(random_bytes, sizeof(random_bytes), 0) != (ssize_t)sizeof(random_bytes)) {
+        unsigned long seed = (unsigned long)getpid() * 2654435761UL + (unsigned long)rand();
+        for (int i = 0; i < 6; i++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            random_bytes[i] = (unsigned char)(seed >> 33);
+        }
+    }
+    for (int i = 0; i < 6; i++) tmpl[len - 6 + i] = letters[random_bytes[i] % 62];
+    return 0;
+}
+int mkstemp(char *tmpl) {
+    for (int attempt = 0; attempt < 128; attempt++) {
+        if (fill_template(tmpl) < 0) return -1;
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
+        size_t len = strlen(tmpl);
+        memcpy(tmpl + len - 6, "XXXXXX", 6);
+    }
+    errno = EEXIST;
+    return -1;
+}
+char *mkdtemp(char *tmpl) {
+    for (int attempt = 0; attempt < 128; attempt++) {
+        if (fill_template(tmpl) < 0) return NULL;
+        if (mkdir(tmpl, 0700) == 0) return tmpl;
+        if (errno != EEXIST) return NULL;
+        size_t len = strlen(tmpl);
+        memcpy(tmpl + len - 6, "XXXXXX", 6);
+    }
+    errno = EEXIST;
+    return NULL;
+}
+float strtof(const char *s, char **end) {
+    return (float)strtod(s, end);
+}
+long double strtold(const char *s, char **end) {
+    return (long double)strtod(s, end);
 }

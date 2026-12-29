@@ -4,7 +4,8 @@ JapOS is a complete x86_64 operating system written from scratch in C11 and
 NASM assembly. It boots through GRUB using the Multiboot2 protocol, renders a
 graphical text console on a linear framebuffer with an embedded 8x16 font,
 and runs a multi-user userland with its own static libc, init, shell, text
-editor, networking stack and 40 standalone command-line utilities.
+editor, networking stack, native C toolchain and 42 standalone
+command-line utilities.
 
 ## Features
 
@@ -46,6 +47,10 @@ editor, networking stack and 40 standalone command-line utilities.
 - Full-screen graphical control center (`japos-ui`) on the framebuffer with
   menu, live system/process/network/mount views and launcher (`ui` builtin)
 - Network utilities: udhcp, ping, wget, ifconfig, nc and dnsd
+- Native C toolchain: chibicc C11 compiler (vendored, MIT) behind a
+  `cc` driver, plus from-scratch JapOS x86-64 assembler (`as`) and static
+  linker (`ld`), so C programs compile, assemble, link and run entirely
+  inside JapOS against the installed headers and libc
 - jap-install copies the live TAR/initrd system to an ext2 disk mounted on
   /mnt, writes an install marker and edits /etc/rc for switch-root
 
@@ -183,6 +188,54 @@ sequences already implemented by the kernel (no kernel changes required).
 The interface restores the terminal mode on exit and before launching child
 programs such as `shell` and `edit`.
 
+## C toolchain (cc, chibicc, as, ld)
+
+JapOS ships a native C toolchain. `cc` is the JapOS driver; it runs the
+vendored chibicc C11 compiler (`/bin/chibicc`, MIT, unmodified upstream),
+which emits x86-64 assembly text, then the JapOS assembler (`/bin/as`),
+written from scratch for JapOS, which emits ELF64 relocatable objects, and
+finally the JapOS static linker (`/bin/ld`), also written from scratch,
+which links the objects with `/usr/lib/crt0.o` and `/usr/lib/libc.a` into a
+static executable. Headers live in `/usr/include` (JapOS libc) and
+`/bin/include` (chibicc's own headers). The toolchain is part of the
+initrd and survives `jap-install` and switch-root, so the installed system
+can compile too.
+
+Compile and run a program inside JapOS:
+
+    edit hello.c
+    cc hello.c -o hello
+    ./hello
+
+A minimal hello.c:
+
+    #include <stdio.h>
+    int main(void) {
+        printf("hello, JapOS %d\n", 42);
+        return 7;
+    }
+
+More forms:
+
+    cc -c hello.c -o hello.o     compile and assemble only
+    cc -S hello.c -o hello.s     stop at assembly text
+    cc main.c add.c -o prog      multi-file program
+    as -o prog.o prog.s          assemble by hand
+    ld -o prog /usr/lib/crt0.o prog.o /usr/lib/libc.a
+    as --version
+    ld --version
+
+Undefined symbols are reported by name and no output file is created.
+`userland/toolchain/README.md` documents the assembler and linker in
+detail, and `userland/chibicc/ASSEMBLY.md` inventories the assembly
+language the assembler accepts.
+
+Toolchain limits: thread-local storage (`__thread`) assembles but the
+linker rejects it with a clear error, because JapOS has no TLS runtime;
+`--gc-sections` is accepted but does not garbage-collect sections; inline
+assembly must use AT&T syntax, Intel syntax is not supported; long double
+is the x87 80-bit type chibicc emits, with the matching libc support.
+
 ## Tests
 
 Build first, then run the QEMU integration suite:
@@ -194,9 +247,11 @@ The suite boots the ISO with AHCI ext2 storage and e1000 user networking.
 It verifies DHCP configuration from rc, ifconfig, ARP, ICMP ping, TCP HTTP
 downloads with Content-Length, chunked encoding and redirects, DNS over UDP
 through the local dnsd utility, TCP and UDP servers, shell and editor
-behavior, ext2 file operations, jap-install, a second boot that switches
-root to the installed ext2 system, networking after switch-root, host-side
-debugfs checks and a clean e2fsck run.
+behavior, ext2 file operations, the native C toolchain (cc/chibicc/as/ld
+compiling and running hello and multi-file programs, `cc -c`, and clear
+undefined-symbol errors), jap-install, a second boot that switches
+root to the installed ext2 system, networking and compiling after
+switch-root, host-side debugfs checks and a clean e2fsck run.
 
 ## Layout
 
@@ -216,6 +271,9 @@ debugfs checks and a clean e2fsck run.
 - userland/editor: full-screen text editor
 - userland/mbedtls: vendored Mbed TLS 3.6.8, unmodified upstream files
 - userland/tls: JapOS socket and entropy glue for Mbed TLS
+- userland/chibicc: vendored chibicc C11 compiler, unmodified upstream files
+- userland/toolchain: JapOS assembler (`as`), static linker (`ld`) and
+  toolchain documentation
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd
@@ -228,10 +286,16 @@ debugfs checks and a clean e2fsck run.
 - No DTLS, no TLS client-certificate requirement on the nc server, and the
   CA bundle is a static snapshot that must be refreshed for new roots
 - Plaintext passwords in /etc/passwd for the test accounts
+- C toolchain: no TLS runtime (`__thread` is rejected at link time),
+  `--gc-sections` accepted without real section garbage collection, and
+  inline assembly in AT&T syntax only (no Intel syntax)
 
 ## License
 
 JapOS is released under the MIT License. See the LICENSE file for details.
+
+chibicc in userland/chibicc is used under the MIT License. Its upstream
+license text is preserved in userland/chibicc/LICENSE.
 
 Mbed TLS 3.6.8 in userland/mbedtls is used under the Apache License,
 Version 2.0. Its upstream license text is preserved in

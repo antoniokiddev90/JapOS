@@ -29,4 +29,7 @@ struct tm *localtime_r(const time_t *timer, struct tm *result);
 time_t mktime(struct tm *tm);
 size_t strftime(char *buf, size_t size, const char *fmt, const struct tm *tm);
 char *ctime(const time_t *timer);
+char *ctime_r(const time_t *timer, char *buf);
+char *asctime(const struct tm *tm);
+char *asctime_r(const struct tm *tm, char *buf);
 #endif

@@ -122,9 +122,20 @@ size_t strftime(char *buf, size_t size, const char *fmt, const struct tm *tm) {
     if (size) buf[pos] = 0;
     return pos;
 }
+char *asctime_r(const struct tm *tm, char *buf) {
+    strftime(buf, 26, "%a %b %e %T %Y\n", tm);
+    return buf;
+}
+char *asctime(const struct tm *tm) {
+    static char buffer[64];
+    return asctime_r(tm, buffer);
+}
+char *ctime_r(const time_t *timer, char *buf) {
+    struct tm tm;
+    localtime_r(timer, &tm);
+    return asctime_r(&tm, buf);
+}
 char *ctime(const time_t *timer) {
     static char buffer[64];
-    struct tm *tm = gmtime(timer);
-    strftime(buffer, sizeof(buffer), "%a %b %e %T %Y\n", tm);
-    return buffer;
+    return ctime_r(timer, buffer);
 }

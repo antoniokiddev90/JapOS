@@ -33,3 +33,23 @@ as packaged by Debian/Ubuntu ca-certificates 20260816ubuntu0.24.04.2. The
 Mozilla certificate data is licensed under the Mozilla Public License,
 Version 2.0. The bundle is included unmodified so that wget and nc can verify
 TLS certificates by default.
+
+chibicc
+-------
+Copyright (c) 2019 Rui Ueyama
+
+JapOS includes chibicc in userland/chibicc, a small C11 compiler that
+emits x86-64 assembly text. chibicc is licensed under the MIT License.
+The complete upstream license text is preserved in
+userland/chibicc/LICENSE.
+
+Upstream: https://github.com/rui314/chibicc
+Commit: 90d1f7f199cc55b13c7fdb5839d1409806633fdb
+Archive: chibicc-90d1f7f199cc55b13c7fdb5839d1409806633fdb.tar.gz
+SHA-256: cadb44e82354002000f6d2bbf41d3155f47a9b3e9abd50a309fdcd9b5ef791e0
+
+The vendored upstream source files and headers are unmodified. JapOS
+adds its own driver in userland/utils/cc.c, documentation in
+userland/chibicc/README.md and userland/chibicc/ASSEMBLY.md, samples in
+userland/chibicc/samples, and libc support in userland/libc. Those
+JapOS additions are licensed under the MIT License.
