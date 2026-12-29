@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <sha256.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 
 struct account {
     char name[64];
-    char password[64];
+    char password[256];
     int uid;
     int gid;
     char home[128];
@@ -234,7 +235,7 @@ int main(int argc, char **argv) {
     if (stat("/proc/stat", &st) != 0) mount("proc", "/proc", "procfs", 0, NULL);
     if (stat("/dev/tty", &st) != 0) mount("devfs", "/dev", "devfs", 0, NULL);
     if (!mount_exists("/tmp")) mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
-    setenv("PATH", "/bin", 1);
+    setenv("PATH", "/bin:/usr/bin", 1);
     setenv("TERM", "ansi", 1);
     signal(SIGCHLD, SIG_IGN);
     signal(SIGINT, SIG_IGN);
@@ -255,12 +256,26 @@ int main(int argc, char **argv) {
         username[strcspn(username, "\r\n")] = 0;
         if (!username[0]) continue;
         if (strcmp(username, "new") == 0 || strcmp(username, "adduser") == 0) {
-            char newname[64]; char newpass[64];
-            printf("New username: "); fflush(stdout);
+            char newname[64];
+            char newpass[64];
+            printf("New username: ");
+            fflush(stdout);
             if (!fgets(newname, sizeof(newname), stdin)) { clearerr(stdin); continue; }
             newname[strcspn(newname, "\r\n")] = 0;
-            printf("New password: "); fflush(stdout);
-            if (!fgets(newpass, sizeof(newpass), stdin)) { clearerr(stdin); continue; }
+            printf("New password: ");
+            fflush(stdout);
+            struct termios saved_termios;
+            struct termios quiet_termios;
+            int have_saved = tcgetattr(0, &saved_termios) == 0;
+            if (have_saved) {
+                quiet_termios = saved_termios;
+                quiet_termios.c_lflag &= ~ECHO;
+                tcsetattr(0, TCSANOW, &quiet_termios);
+            }
+            char *newpass_result = fgets(newpass, sizeof(newpass), stdin);
+            if (have_saved) tcsetattr(0, TCSANOW, &saved_termios);
+            printf("\n");
+            if (!newpass_result) { clearerr(stdin); continue; }
             newpass[strcspn(newpass, "\r\n")] = 0;
             if (newname[0] && newpass[0]) {
                 pid_t cpid = fork();
@@ -269,7 +284,10 @@ int main(int argc, char **argv) {
                     execve("/bin/adduser", av, environ);
                     _exit(127);
                 }
-                if (cpid > 0) { int st2; while (waitpid(cpid, &st2, 0) < 0 && errno == EINTR) {} }
+                if (cpid > 0) {
+                    int status2;
+                    while (waitpid(cpid, &status2, 0) < 0 && errno == EINTR) {}
+                }
             } else {
                 printf("adduser: empty name/password\n");
             }
@@ -295,7 +313,10 @@ int main(int argc, char **argv) {
         password[strcspn(password, "\r\n")] = 0;
         struct account account;
         memset(&account, 0, sizeof(account));
-        if (!find_account(username, &account) || strcmp(account.password, password) != 0) {
+        int found = find_account(username, &account);
+        const char *stored = found ? account.password :
+            "sha256$10000$4a61704f532d64756d6d792d73616c7431$0000000000000000000000000000000000000000000000000000000000000000";
+        if (!found || !password_verify(stored, password)) {
             printf("login incorrect\n");
             continue;
         }
@@ -311,7 +332,7 @@ int main(int argc, char **argv) {
             setenv("USER", account.name, 1);
             setenv("LOGNAME", account.name, 1);
             setenv("SHELL", account.shell, 1);
-            setenv("PATH", "/bin", 1);
+            setenv("PATH", "/bin:/usr/bin", 1);
             if (chdir(account.home) != 0) chdir("/");
             char *shell_argv[] = { account.shell, NULL };
             execve(account.shell, shell_argv, environ);

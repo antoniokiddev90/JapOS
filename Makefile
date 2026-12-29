@@ -121,6 +121,11 @@ build/bin/wget: userland/utils/wget.c build/crt0.o build/libc.a build/libmbedtls
 	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/wget.o
 	$(LD) -T userland/linker.ld --gc-sections -o $@ build/crt0.o build/utils/wget.o build/tls/japos_tls.o build/libmbedtls.a build/libc.a
 
+build/bin/pkg: userland/utils/pkg.c build/crt0.o build/libc.a build/libmbedtls.a build/tls/japos_tls.o userland/linker.ld userland/tls/japos_tls.h $(LIBC_HEADERS) $(MBEDTLS_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/pkg.o
+	$(LD) -T userland/linker.ld --gc-sections -o $@ build/crt0.o build/utils/pkg.o build/tls/japos_tls.o build/libmbedtls.a build/libc.a
+
 build/bin/nc: userland/utils/nc.c build/crt0.o build/libc.a build/libmbedtls.a build/tls/japos_tls.o userland/linker.ld userland/tls/japos_tls.h $(LIBC_HEADERS) $(MBEDTLS_HEADERS)
 	@mkdir -p $(dir $@) build/utils
 	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/nc.o
@@ -157,7 +162,7 @@ build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(L
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

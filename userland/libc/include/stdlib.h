@@ -30,6 +30,17 @@ void qsort(void *base, size_t count, size_t size, int (*cmp)(const void *, const
 void *bsearch(const void *key, const void *base, size_t count, size_t size, int (*cmp)(const void *, const void *));
 int abs(int x);
 long labs(long x);
+long long llabs(long long x);
+typedef struct { int quot; int rem; } div_t;
+typedef struct { long quot; long rem; } ldiv_t;
+typedef struct { long long quot; long long rem; } lldiv_t;
+div_t div(int numer, int denom);
+ldiv_t ldiv(long numer, long denom);
+lldiv_t lldiv(long long numer, long long denom);
+double atof(const char *s);
+long random(void);
+void srandom(unsigned int seed);
+char *mktemp(char *tmpl);
 int rand(void);
 void srand(unsigned int seed);
 int system(const char *command);

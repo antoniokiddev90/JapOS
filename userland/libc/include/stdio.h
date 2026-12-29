@@ -9,6 +9,11 @@
 #define SEEK_END 2
 #define BUFSIZ 1024
 #define FILENAME_MAX 512
+#define L_tmpnam 64
+#define TMP_MAX 10000
+#define _IOFBF 0
+#define _IOLBF 1
+#define _IONBF 2
 typedef struct FILE {
     int fd;
     int flags;
@@ -63,6 +68,21 @@ int feof(FILE *stream);
 int ferror(FILE *stream);
 void clearerr(FILE *stream);
 int remove(const char *path);
+FILE *freopen(const char *path, const char *mode, FILE *stream);
+FILE *fdopen(int fd, const char *mode);
+FILE *tmpfile(void);
+char *tmpnam(char *s);
+FILE *popen(const char *command, const char *mode);
+int pclose(FILE *stream);
+int fileno(FILE *stream);
+int getc_unlocked(FILE *stream);
+int putc_unlocked(int c, FILE *stream);
+int getchar_unlocked(void);
+void flockfile(FILE *stream);
+void funlockfile(FILE *stream);
+int ftrylockfile(FILE *stream);
+int fseeko(FILE *stream, off_t offset, int whence);
+off_t ftello(FILE *stream);
 int rename(const char *oldpath, const char *newpath);
 void perror(const char *s);
 #endif

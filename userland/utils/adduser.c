@@ -1,4 +1,6 @@
 #include <errno.h>
+#include <sha256.h>
+#include <sys/random.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -112,16 +114,27 @@ int main(int argc, char **argv) {
         fprintf(stderr, "adduser: cannot create %s: %s\n", home, strerror(errno));
         return 1;
     }
+    chown(home, (uid_t)uid, (gid_t)gid);
 
+    unsigned char salt[PASSWORD_SALT_SIZE];
+    if (getrandom(salt, sizeof(salt), 0) != (ssize_t)sizeof(salt)) {
+        fprintf(stderr, "adduser: cannot read random salt: %s\n", strerror(errno));
+        return 1;
+    }
+    char stored[160];
+    if (password_hash(pass, salt, sizeof(salt), PASSWORD_HASH_ITERATIONS,
+                      stored, sizeof(stored)) != 0) {
+        fprintf(stderr, "adduser: cannot hash password\n");
+        return 1;
+    }
     FILE *f = fopen("/etc/passwd", "a");
     if (!f) {
         fprintf(stderr, "adduser: cannot open /etc/passwd: %s\n", strerror(errno));
         return 1;
     }
-    fprintf(f, "%s:%s:%d:%d:%s:%s:/bin/shell\n", name, pass, uid, gid, name, home);
+    fprintf(f, "%s:%s:%d:%d:%s:%s:/bin/shell\n", name, stored, uid, gid, name, home);
     fclose(f);
 
-    /* add group */
     FILE *g = fopen("/etc/group", "a");
     if (g) {
         fprintf(g, "%s:x:%d:%s\n", name, gid, name);

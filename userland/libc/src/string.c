@@ -204,6 +204,9 @@ char *strerror(int errnum) {
     case ESPIPE: return "Illegal seek";
     case EROFS: return "Read-only file system";
     case EPIPE: return "Broken pipe";
+    case EDOM: return "Numerical argument out of domain";
+    case ERANGE: return "Numerical result out of range";
+    case EILSEQ: return "Invalid or incomplete multibyte or wide character";
     case ENAMETOOLONG: return "File name too long";
     case ENOSYS: return "Function not implemented";
     case ENOTEMPTY: return "Directory not empty";
@@ -243,6 +246,18 @@ int isprint(int c) { return c >= 32 && c < 127; }
 int ispunct(int c) { return isprint(c) && !isalnum(c) && c != ' '; }
 int isxdigit(int c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 int iscntrl(int c) { return c < 32 || c == 127; }
+int isgraph(int c) { return c > 32 && c < 127; }
+int isblank(int c) { return c == ' ' || c == '\t'; }
+int strcoll(const char *a, const char *b) { return strcmp(a, b); }
+size_t strxfrm(char *dst, const char *src, size_t n) {
+    size_t len = strlen(src);
+    if (n > 0) {
+        size_t copy = len < n - 1 ? len : n - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = 0;
+    }
+    return len;
+}
 int toupper(int c) { return islower(c) ? c - 'a' + 'A' : c; }
 int tolower(int c) { return isupper(c) ? c - 'A' + 'a' : c; }
 void __assert_fail(const char *expr, const char *file, int line) {

@@ -20,6 +20,7 @@ volatile int console_fg_pid = -1;
 static int raw_mode;
 static int echo_enabled = 1;
 static int graphics_mode;
+static int cursor_visible = 1;
 static uint8_t input_queue[8192];
 static size_t input_head, input_tail;
 static char line_buffer[1024];
@@ -57,7 +58,7 @@ static void draw_cell(int x, int y) {
     }
 }
 static void draw_cursor(void) {
-    if (!fb_addr || graphics_mode) return;
+    if (!fb_addr || graphics_mode || !cursor_visible) return;
     int x = cursor_x >= cols ? cols - 1 : cursor_x;
     int y = cursor_y >= rows ? rows - 1 : cursor_y;
     uint32_t *pixels = (uint32_t *)(fb_addr + (uint64_t)(y * 16 + 15) * fb_pitch + (uint64_t)x * 8 * 4);
@@ -128,6 +129,10 @@ static void newline(void) {
 static void apply_ansi(char final) {
     int p0 = ansi_param_count > 0 ? ansi_params[0] : 0;
     int p1 = ansi_param_count > 1 ? ansi_params[1] : 0;
+    if (final == 'H' || final == 'f' || final == 'A' || final == 'B' ||
+        final == 'C' || final == 'D' || final == 'G')
+        draw_cell(cursor_x >= cols ? cols - 1 : cursor_x,
+                  cursor_y >= rows ? rows - 1 : cursor_y);
     switch (final) {
     case 'H':
     case 'f':
@@ -215,7 +220,18 @@ void console_putc(char c) {
             return;
         }
         ansi_state = 0;
-        if (!ansi_private) apply_ansi(c);
+        if (ansi_private) {
+            if (ansi_param_count > 0 && ansi_params[0] == 25 && (c == 'l' || c == 'h')) {
+                cursor_visible = c == 'h';
+                if (cursor_visible)
+                    draw_cursor();
+                else
+                    draw_cell(cursor_x >= cols ? cols - 1 : cursor_x,
+                              cursor_y >= rows ? rows - 1 : cursor_y);
+            }
+        } else {
+            apply_ansi(c);
+        }
         return;
     }
     if (c == 27) { ansi_state = 1; return; }

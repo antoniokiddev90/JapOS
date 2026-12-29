@@ -54,12 +54,96 @@ long long strtoll(const char *s, char **end, int base) {
 unsigned long long strtoull(const char *s, char **end, int base) {
     return (unsigned long long)strtoul(s, end, base);
 }
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int word_match(const char *s, const char *word) {
+    while (*word) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
+        if (c != *word) return 0;
+        s++;
+        word++;
+    }
+    return 1;
+}
 double strtod(const char *s, char **end) {
     const char *start = s;
     while (isspace((unsigned char)*s)) s++;
     int neg = 0;
     if (*s == '-') { neg = 1; s++; }
     else if (*s == '+') s++;
+    if (word_match(s, "infinity")) {
+        if (end) *end = (char *)(s + 8);
+        return neg ? -__builtin_huge_val() : __builtin_huge_val();
+    }
+    if (word_match(s, "inf")) {
+        if (end) *end = (char *)(s + 3);
+        return neg ? -__builtin_huge_val() : __builtin_huge_val();
+    }
+    if (word_match(s, "nan")) {
+        const char *finish = s + 3;
+        if (*finish == '(') {
+            const char *scan = finish + 1;
+            while ((*scan >= '0' && *scan <= '9') || (*scan >= 'a' && *scan <= 'z') ||
+                   (*scan >= 'A' && *scan <= 'Z') || *scan == '_') scan++;
+            if (*scan == ')') finish = scan + 1;
+        }
+        if (end) *end = (char *)finish;
+        double value = __builtin_nan("");
+        return neg ? -value : value;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
+        (hex_digit(s[2]) >= 0 || (s[2] == '.' && hex_digit(s[3]) >= 0))) {
+        s += 2;
+        double value = 0;
+        int any = 0;
+        while (hex_digit(*s) >= 0) {
+            value = value * 16 + hex_digit(*s);
+            s++;
+            any = 1;
+        }
+        if (*s == '.') {
+            s++;
+            double place = 1.0 / 16.0;
+            while (hex_digit(*s) >= 0) {
+                value += hex_digit(*s) * place;
+                place /= 16;
+                s++;
+                any = 1;
+            }
+        }
+        if (any && (*s == 'p' || *s == 'P')) {
+            const char *exp_start = s;
+            s++;
+            int exp_neg = 0;
+            if (*s == '-') { exp_neg = 1; s++; }
+            else if (*s == '+') s++;
+            if (isdigit((unsigned char)*s)) {
+                int exponent = 0;
+                while (isdigit((unsigned char)*s)) {
+                    if (exponent < 100000) exponent = exponent * 10 + (*s - '0');
+                    s++;
+                }
+                while (exponent > 0) {
+                    int step = exponent > 500 ? 500 : exponent;
+                    double factor = 1;
+                    for (int i = 0; i < step; i++) factor *= 2;
+                    value = exp_neg ? value / factor : value * factor;
+                    exponent -= step;
+                    if (value == 0 || value > 1.7976931348623157e308) break;
+                }
+            } else {
+                s = exp_start;
+            }
+        }
+        if (end) *end = (char *)(any ? s : start);
+        if (value > 1.7976931348623157e308) errno = ERANGE;
+        return neg ? -value : value;
+    }
     double value = 0;
     int any = 0;
     while (isdigit((unsigned char)*s)) {
@@ -86,17 +170,23 @@ double strtod(const char *s, char **end) {
         if (isdigit((unsigned char)*s)) {
             int exponent = 0;
             while (isdigit((unsigned char)*s)) {
-                exponent = exponent * 10 + (*s - '0');
+                if (exponent < 100000) exponent = exponent * 10 + (*s - '0');
                 s++;
             }
-            double factor = 1;
-            for (int i = 0; i < exponent; i++) factor *= 10;
-            value = exp_neg ? value / factor : value * factor;
+            while (exponent > 0) {
+                int step = exponent > 300 ? 300 : exponent;
+                double factor = 1;
+                for (int i = 0; i < step; i++) factor *= 10;
+                value = exp_neg ? value / factor : value * factor;
+                exponent -= step;
+                if (value == 0 || value > 1.7976931348623157e308) break;
+            }
         } else {
             s = exp_start;
         }
     }
     if (end) *end = (char *)(any ? s : start);
+    if (value > 1.7976931348623157e308) errno = ERANGE;
     return neg ? -value : value;
 }
 static int env_count(void) {
@@ -292,4 +382,45 @@ float strtof(const char *s, char **end) {
 }
 long double strtold(const char *s, char **end) {
     return (long double)strtod(s, end);
+}
+
+long long llabs(long long x) { return x < 0 ? -x : x; }
+div_t div(int numer, int denom) {
+    div_t result;
+    result.quot = numer / denom;
+    result.rem = numer % denom;
+    return result;
+}
+ldiv_t ldiv(long numer, long denom) {
+    ldiv_t result;
+    result.quot = numer / denom;
+    result.rem = numer % denom;
+    return result;
+}
+lldiv_t lldiv(long long numer, long long denom) {
+    lldiv_t result;
+    result.quot = numer / denom;
+    result.rem = numer % denom;
+    return result;
+}
+double atof(const char *s) { return strtod(s, NULL); }
+static unsigned long long random_state = 0x9e3779b97f4a7c15ULL;
+void srandom(unsigned int seed) {
+    random_state = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < 8; i++) random();
+}
+long random(void) {
+    unsigned long long x = random_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    random_state = x;
+    return (long)((x * 0x2545f4914f6cdd1dULL) >> 33);
+}
+char *mktemp(char *tmpl) {
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return NULL;
+    close(fd);
+    unlink(tmpl);
+    return tmpl;
 }

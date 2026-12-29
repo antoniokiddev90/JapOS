@@ -54,6 +54,9 @@ command-line utilities.
   client graphics API over kernel IPC (`libgui`), plus the legacy
   full-screen `japos-ui` control center
 - Network utilities: udhcp, ping, wget, ifconfig, nc and dnsd
+- Package manager (`pkg`): installs uncompressed .tar packages over
+  HTTPS from the JapOS-repo GitHub Pages repository, verifying SHA-256
+  against the repository index before installing
 - Native C toolchain: chibicc C11 compiler (vendored, MIT) behind a
   `cc` driver, plus from-scratch JapOS x86-64 assembler (`as`) and static
   linker (`ld`), so C programs compile, assemble, link and run entirely
@@ -172,6 +175,14 @@ Two accounts are defined in /etc/passwd:
 - root / root
 - user / user
 
+Passwords are stored in /etc/passwd as salted, iterated SHA-256
+hashes (`sha256$10000$<salt-hex>$<hash-hex>`), verified in constant
+time at login; legacy plaintext fields from older installs are still
+accepted so existing systems keep logging in. Change a password with
+`passwd`, which draws a fresh random salt. The SHA-256 code lives in
+the libc (`<sha256.h>`) and is shared with the pkg package manager.
+See `docs/passwords.md`.
+
 After login the JapOS shell starts with the prompt `japos>`. Type `help`
 for the list of builtins and programs. The editor is started with
 `edit <file>`.
@@ -283,6 +294,38 @@ linker rejects it with a clear error, because JapOS has no TLS runtime;
 assembly must use AT&T syntax, Intel syntax is not supported; long double
 is the x87 80-bit type chibicc emits, with the matching libc support.
 
+## Package manager (pkg)
+
+`pkg` installs software from the JapOS package repository, hosted on
+GitHub Pages at https://antoniokiddev90.github.io/JapOS-repo/ and
+configured in `/etc/pkg.conf`. Packages are uncompressed ustar files
+named `<name>-<version>.tar` containing `licenses/*.txt`, `bin/*`,
+`lib/*`, `cfg/*`, `package.txt` and `version.txt`. They install to
+`/usr/bin`, `/usr/lib`, `/etc/<package>` and
+`/usr/share/licenses/<package>`; edited configuration files are
+preserved on upgrade and remove. The repository `index.txt` lists
+name, version, file, size, SHA-256, dependencies and description, and
+`pkg` refuses to install anything whose SHA-256 does not match.
+
+```
+pkg update
+pkg list
+pkg search hello
+pkg info hello
+pkg install hello
+hello
+pkg upgrade
+pkg remove hello
+```
+
+Downloads use the Mbed TLS stack with certificate verification, the
+same as `wget`. When a package `.tar` is not served directly, `pkg` falls
+back to a base64-encoded `<name>-<version>.tar.b64` and verifies the
+decoded tar against the same SHA-256. Package SHA-256 checks use the libc SHA-256
+implementation shared with login password hashing. Installed state lives in `/var/lib/pkg/`. Packages are
+built on the host with `tools/mkpkg.py`; see `docs/pkg.md` for the
+full package and index format.
+
 ## Tests
 
 Build first, then run the QEMU integration suite:
@@ -328,11 +371,13 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
   term, tasks, image_viewer, snake, tetris, pong)
 - userland/stb: vendored stb_image.h, unmodified upstream file
 - share: desktop icons, wallpapers and .desktop entries for the initrd
-- docs: kernel IPC/mouse/video group and GUI IPC/API documentation
+- docs: kernel IPC/mouse/video group, GUI IPC/API and pkg package
+  format documentation
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd
-- tools: QEMU integration test suite
+- tools: QEMU integration test suite, placeholder artwork generator
+  and the mkpkg package builder
 
 ## Current limits
 
@@ -340,7 +385,9 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - Basic TCP implementation intended for local and QEMU networking tests
 - No DTLS, no TLS client-certificate requirement on the nc server, and the
   CA bundle is a static snapshot that must be refreshed for new roots
-- Plaintext passwords in /etc/passwd for the test accounts
+- Built-in accounts use well-known default passwords (root/root,
+  user/user) with fixed documented salts; change them with `passwd`
+  after installing
 - Graphical desktop: one 1024x768 framebuffer, windows up to 960x660
   content, no window resizing yet
 - C toolchain: no TLS runtime (`__thread` is rejected at link time),

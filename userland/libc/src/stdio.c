@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static FILE stdin_file;
@@ -95,7 +96,11 @@ int fclose(FILE *stream) {
     return result == 0 ? 0 : EOF;
 }
 int fflush(FILE *stream) {
-    if (!stream) return 0;
+    if (!stream) {
+        fflush(stdout);
+        fflush(stderr);
+        return 0;
+    }
     if (stream->mem_ptr) return memstream_sync(stream);
     return 0;
 }
@@ -290,86 +295,233 @@ static void format_uint(struct format_output *out, unsigned long long value, int
     while (count > 0) format_emit(out, digits[--count]);
     if (left_align) format_pad(out, width - total, ' ');
 }
-static void format_double(struct format_output *out, double value, int width, int precision,
-                          int zero_pad, int left_align, int plus, int space, char spec) {
-    if (precision < 0) precision = 6;
-    char buffer[128];
+static void format_hex_double(struct format_output *out, double value, int width,
+                              int precision, int zero_pad, int left_align, int plus,
+                              int space, int alternate, char spec) {
+    char buffer[96];
     int pos = 0;
+    int upper = spec == 'A';
     if (value != value) {
-        strcpy(buffer, "nan");
-        pos = 3;
-    } else if (value > 1e308 || value < -1e308) {
-        strcpy(buffer, value < 0 ? "-inf" : "inf");
-        pos = (int)strlen(buffer);
+        const char *text = upper ? "NAN" : "nan";
+        while (*text) buffer[pos++] = *text++;
+    } else if (value > 1.7976931348623157e308 || value < -1.7976931348623157e308) {
+        if (value < 0) buffer[pos++] = '-';
+        else if (plus) buffer[pos++] = '+';
+        else if (space) buffer[pos++] = ' ';
+        const char *text = upper ? "INF" : "inf";
+        while (*text) buffer[pos++] = *text++;
     } else {
-        if (value < 0) {
+        if (value < 0 || (value == 0 && 1.0 / value < 0)) {
             buffer[pos++] = '-';
             value = -value;
         } else if (plus) buffer[pos++] = '+';
         else if (space) buffer[pos++] = ' ';
-        if (spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
-            int exponent = 0;
-            if (value != 0) {
-                while (value >= 10) { value /= 10; exponent++; }
-                while (value < 1) { value *= 10; exponent--; }
-            }
-            if (spec == 'g' || spec == 'G') {
-                if (exponent >= -4 && exponent < precision) {
-                    precision = precision - exponent - 1;
-                    if (precision < 0) precision = 0;
-                    double scaled = value;
-                    for (int i = 0; i < exponent; i++) scaled *= 10;
-                    value = scaled;
-                    goto fixed;
-                }
-            }
-            unsigned long long int_part = (unsigned long long)value;
-            buffer[pos++] = '0' + (char)int_part;
-            double fraction = value - (double)int_part;
-            if (precision > 0) {
-                buffer[pos++] = '.';
-                for (int i = 0; i < precision; i++) {
-                    fraction *= 10;
-                    int digit = (int)fraction;
-                    buffer[pos++] = '0' + (char)digit;
-                    fraction -= digit;
-                }
-            }
-            buffer[pos++] = spec == 'E' || spec == 'G' ? 'E' : 'e';
-            buffer[pos++] = exponent < 0 ? '-' : '+';
-            if (exponent < 0) exponent = -exponent;
-            buffer[pos++] = '0' + (char)(exponent / 10);
-            buffer[pos++] = '0' + (char)(exponent % 10);
-            buffer[pos] = 0;
-            goto emit;
+        unsigned long long bits;
+        memcpy(&bits, &value, sizeof(bits));
+        int exponent = (int)((bits >> 52) & 0x7ff);
+        unsigned long long fraction = bits & 0x000fffffffffffffULL;
+        buffer[pos++] = '0';
+        buffer[pos++] = upper ? 'X' : 'x';
+        int digits[14];
+        if (exponent == 0 && fraction == 0) {
+            buffer[pos++] = '0';
+            exponent = 0;
+            for (int i = 0; i < 13; i++) digits[i] = 0;
+        } else if (exponent == 0) {
+            buffer[pos++] = '0';
+            exponent = -1022;
+            for (int i = 0; i < 13; i++) digits[i] = (int)((fraction >> (48 - 4 * i)) & 0xf);
+        } else {
+            buffer[pos++] = '1';
+            exponent -= 1023;
+            for (int i = 0; i < 13; i++) digits[i] = (int)((fraction >> (48 - 4 * i)) & 0xf);
         }
-fixed:;
-        unsigned long long int_part = (unsigned long long)value;
-        char int_digits[32];
-        int int_count = 0;
-        if (int_part == 0) int_digits[int_count++] = '0';
-        while (int_part) {
-            int_digits[int_count++] = '0' + (char)(int_part % 10);
-            int_part /= 10;
-        }
-        while (int_count > 0) buffer[pos++] = int_digits[--int_count];
-        double fraction = value - (double)(unsigned long long)value;
-        if (precision > 0) {
-            buffer[pos++] = '.';
-            for (int i = 0; i < precision; i++) {
-                fraction *= 10;
-                int digit = (int)fraction;
-                if (i == precision - 1 && fraction - digit >= 0.5) digit++;
-                buffer[pos++] = '0' + (char)digit;
-                fraction -= (int)fraction;
+        int count = precision < 0 ? 13 : precision;
+        if (precision >= 0 && precision < 13) {
+            int round_up = digits[precision] > 8 ||
+                (digits[precision] == 8 && (precision == 0 || (digits[precision - 1] & 1)));
+            for (int i = precision + 1; i < 13; i++) if (digits[i]) round_up = digits[precision] >= 8;
+            if (round_up) {
+                int i = precision - 1;
+                while (i >= 0 && digits[i] == 15) digits[i--] = 0;
+                if (i >= 0) digits[i]++;
+                else buffer[pos - 1]++;
             }
         }
-        buffer[pos] = 0;
+        if (precision < 0) {
+            while (count > 0 && digits[count - 1] == 0) count--;
+        }
+        if (count > 0 || alternate) buffer[pos++] = '.';
+        for (int i = 0; i < count; i++) {
+            int d = i < 13 ? digits[i] : 0;
+            buffer[pos++] = d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10;
+        }
+        buffer[pos++] = upper ? 'P' : 'p';
+        buffer[pos++] = exponent < 0 ? '-' : '+';
+        if (exponent < 0) exponent = -exponent;
+        char exp_digits[8];
+        int exp_count = 0;
+        if (exponent == 0) exp_digits[exp_count++] = '0';
+        while (exponent) {
+            exp_digits[exp_count++] = '0' + exponent % 10;
+            exponent /= 10;
+        }
+        while (exp_count > 0) buffer[pos++] = exp_digits[--exp_count];
     }
-emit:;
-    int len = (int)strlen(buffer);
-    if (!left_align) format_pad(out, width - len, zero_pad ? '0' : ' ');
-    for (int i = 0; buffer[i]; i++) format_emit(out, buffer[i]);
+    buffer[pos] = 0;
+    int len = pos;
+    int sign_len = buffer[0] == '-' || buffer[0] == '+' || buffer[0] == ' ' ? 1 : 0;
+    if (!left_align && !zero_pad) format_pad(out, width - len, ' ');
+    if (!left_align && zero_pad) {
+        for (int i = 0; i < sign_len; i++) format_emit(out, buffer[i]);
+        format_pad(out, width - len, '0');
+        for (int i = sign_len; i < len; i++) format_emit(out, buffer[i]);
+    } else {
+        for (int i = 0; i < len; i++) format_emit(out, buffer[i]);
+    }
+    if (left_align) format_pad(out, width - len, ' ');
+}
+static void format_double(struct format_output *out, double value, int width, int precision,
+                          int zero_pad, int left_align, int plus, int space, int alternate,
+                          char spec) {
+    if (spec == 'a' || spec == 'A') {
+        format_hex_double(out, value, width, precision, zero_pad, left_align, plus, space,
+                          alternate, spec);
+        return;
+    }
+    int upper = spec == 'E' || spec == 'G' || spec == 'F';
+    char buffer[512];
+    int pos = 0;
+    if (value != value) {
+        if (plus) buffer[pos++] = '+';
+        else if (space) buffer[pos++] = ' ';
+        const char *text = upper ? "NAN" : "nan";
+        while (*text) buffer[pos++] = *text++;
+    } else if (value > 1.7976931348623157e308 || value < -1.7976931348623157e308) {
+        if (value < 0) buffer[pos++] = '-';
+        else if (plus) buffer[pos++] = '+';
+        else if (space) buffer[pos++] = ' ';
+        const char *text = upper ? "INF" : "inf";
+        while (*text) buffer[pos++] = *text++;
+    } else {
+        if (value < 0 || (value == 0 && 1.0 / value < 0)) {
+            buffer[pos++] = '-';
+            value = -value;
+        } else if (plus) buffer[pos++] = '+';
+        else if (space) buffer[pos++] = ' ';
+        int exponent = 0;
+        double scaled = value;
+        if (scaled != 0) {
+            while (scaled >= 10) { scaled /= 10; exponent++; }
+            while (scaled < 1) { scaled *= 10; exponent--; }
+        }
+        char digits[24];
+        int digit_count = 20;
+        for (int i = 0; i < digit_count; i++) {
+            int d = (int)scaled;
+            if (d > 9) d = 9;
+            digits[i] = '0' + d;
+            scaled = (scaled - d) * 10;
+        }
+        int significant;
+        int use_exponent = 0;
+        int fraction_digits;
+        if (spec == 'e' || spec == 'E') {
+            if (precision < 0) precision = 6;
+            significant = precision + 1;
+            fraction_digits = precision;
+            use_exponent = 1;
+        } else if (spec == 'g' || spec == 'G') {
+            if (precision < 0) precision = 6;
+            if (precision == 0) precision = 1;
+            significant = precision;
+            if (exponent >= -4 && exponent < precision) {
+                fraction_digits = precision - exponent - 1;
+            } else {
+                use_exponent = 1;
+                fraction_digits = precision - 1;
+            }
+        } else {
+            if (precision < 0) precision = 6;
+            if (precision > 180) precision = 180;
+            fraction_digits = precision;
+            significant = exponent + 1 + precision;
+            if (significant < 1) significant = 1;
+        }
+        if (significant > 19) significant = 19;
+        if (significant < 1) significant = 1;
+        if (digits[significant] > '5' ||
+            (digits[significant] == '5' && ((digits[significant - 1] - '0') & 1))) {
+            int i = significant - 1;
+            while (i >= 0 && digits[i] == '9') digits[i--] = '0';
+            if (i >= 0) digits[i]++;
+            else {
+                digits[0] = '1';
+                exponent++;
+                if ((spec == 'g' || spec == 'G') && !use_exponent && exponent >= precision) {
+                    use_exponent = 1;
+                    fraction_digits = precision - 1;
+                }
+            }
+        }
+        for (int i = significant; i < digit_count; i++) digits[i] = '0';
+        if (use_exponent) {
+            buffer[pos++] = digits[0];
+            int frac = fraction_digits;
+            if (!alternate && (spec == 'g' || spec == 'G')) {
+                while (frac > 0 && digits[frac] == '0') frac--;
+            }
+            if (frac > 0 || alternate) buffer[pos++] = '.';
+            for (int i = 1; i <= frac; i++) buffer[pos++] = i < digit_count ? digits[i] : '0';
+            buffer[pos++] = upper ? 'E' : 'e';
+            buffer[pos++] = exponent < 0 ? '-' : '+';
+            int e = exponent < 0 ? -exponent : exponent;
+            if (e < 10) buffer[pos++] = '0';
+            char exp_digits[8];
+            int exp_count = 0;
+            if (e == 0) exp_digits[exp_count++] = '0';
+            while (e) {
+                exp_digits[exp_count++] = '0' + e % 10;
+                e /= 10;
+            }
+            while (exp_count > 0) buffer[pos++] = exp_digits[--exp_count];
+        } else {
+            int integer_digits = exponent + 1;
+            if (integer_digits <= 0) {
+                buffer[pos++] = '0';
+            } else {
+                for (int i = 0; i < integer_digits; i++)
+                    buffer[pos++] = i < digit_count ? digits[i] : '0';
+            }
+            int frac = fraction_digits;
+            if (!alternate && (spec == 'g' || spec == 'G')) {
+                while (frac > 0) {
+                    int index = integer_digits + frac - 1;
+                    char c = index < 0 ? '0' : index < digit_count ? digits[index] : '0';
+                    if (c != '0') break;
+                    frac--;
+                }
+            }
+            if (frac > 0 || alternate) buffer[pos++] = '.';
+            for (int i = 0; i < frac; i++) {
+                int index = integer_digits + i;
+                buffer[pos++] = index < 0 ? '0' : index < digit_count ? digits[index] : '0';
+            }
+        }
+    }
+    buffer[pos] = 0;
+    int len = pos;
+    int sign_len = buffer[0] == '-' || buffer[0] == '+' || buffer[0] == ' ' ? 1 : 0;
+    int finite = !(len >= 3 && (buffer[len - 1] == 'n' || buffer[len - 1] == 'N' ||
+                                buffer[len - 1] == 'f' || buffer[len - 1] == 'F'));
+    if (!left_align && !(zero_pad && finite)) format_pad(out, width - len, ' ');
+    if (!left_align && zero_pad && finite) {
+        for (int i = 0; i < sign_len; i++) format_emit(out, buffer[i]);
+        format_pad(out, width - len, '0');
+        for (int i = sign_len; i < len; i++) format_emit(out, buffer[i]);
+    } else {
+        for (int i = 0; i < len; i++) format_emit(out, buffer[i]);
+    }
     if (left_align) format_pad(out, width - len, ' ');
 }
 static int format_core(struct format_output *out, const char *fmt, va_list ap) {
@@ -503,7 +655,9 @@ static int format_core(struct format_output *out, const char *fmt, va_list ap) {
         case 'E':
         case 'g':
         case 'G':
-            format_double(out, va_arg(ap, double), width, precision, zero_pad, left_align, plus, space, spec);
+        case 'a':
+        case 'A':
+            format_double(out, va_arg(ap, double), width, precision, zero_pad, left_align, plus, space, alternate, spec);
             break;
         default:
             format_emit(out, '%');
@@ -742,4 +896,174 @@ int setvbuf(FILE *stream, char *buffer, int mode, size_t size) {
     (void)mode;
     (void)size;
     return 0;
+}
+
+static int mode_flags(const char *mode) {
+    int plus = 0;
+    for (int i = 1; mode[i]; i++) {
+        if (mode[i] == '+') plus = 1;
+        else if (mode[i] != 'b' && mode[i] != 'e' && mode[i] != 'x') return -1;
+    }
+    if (mode[0] == 'r') return plus ? O_RDWR : O_RDONLY;
+    if (mode[0] == 'w') return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    if (mode[0] == 'a') return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    return -1;
+}
+static FILE *wrap_fd(int fd, int flags) {
+    FILE *stream = malloc(sizeof(FILE));
+    if (!stream) return NULL;
+    memset(stream, 0, sizeof(*stream));
+    stream->fd = fd;
+    stream->flags = flags;
+    stream->ungetc_char = -1;
+    return stream;
+}
+FILE *fdopen(int fd, const char *mode) {
+    int flags = mode_flags(mode);
+    if (flags < 0 || fd < 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return wrap_fd(fd, flags);
+}
+FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    if (!stream || stream->mem_ptr) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (!path) return stream;
+    int flags = mode_flags(mode);
+    if (flags < 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    int fd = open(path, flags, 0666);
+    if (fd < 0) return NULL;
+    close(stream->fd);
+    stream->fd = fd;
+    stream->flags = flags;
+    stream->eof = 0;
+    stream->error = 0;
+    stream->ungetc_char = -1;
+    stream->buffer_pos = 0;
+    stream->buffer_len = 0;
+    return stream;
+}
+FILE *tmpfile(void) {
+    char path[] = "/tmp/tmpXXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        char fallback[] = "tmpXXXXXX";
+        fd = mkstemp(fallback);
+        if (fd < 0) return NULL;
+        unlink(fallback);
+    } else {
+        unlink(path);
+    }
+    FILE *stream = wrap_fd(fd, O_RDWR);
+    if (!stream) close(fd);
+    return stream;
+}
+char *tmpnam(char *s) {
+    static char buffer[L_tmpnam];
+    static unsigned int counter;
+    char *out = s ? s : buffer;
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        counter++;
+        snprintf(out, L_tmpnam, "/tmp/tmp%ld_%u", (long)getpid(), counter);
+        if (access(out, 0) != 0) return out;
+    }
+    errno = EEXIST;
+    return NULL;
+}
+int fileno(FILE *stream) {
+    if (!stream || stream->mem_ptr) {
+        errno = EBADF;
+        return -1;
+    }
+    return stream->fd;
+}
+int getc_unlocked(FILE *stream) { return fgetc(stream); }
+int putc_unlocked(int c, FILE *stream) { return fputc(c, stream); }
+int getchar_unlocked(void) { return fgetc(stdin); }
+void flockfile(FILE *stream) { (void)stream; }
+void funlockfile(FILE *stream) { (void)stream; }
+int ftrylockfile(FILE *stream) { (void)stream; return 0; }
+int fseeko(FILE *stream, off_t offset, int whence) {
+    return fseek(stream, (long)offset, whence);
+}
+off_t ftello(FILE *stream) {
+    return (off_t)ftell(stream);
+}
+struct popen_entry {
+    FILE *stream;
+    pid_t pid;
+};
+static struct popen_entry popen_table[16];
+FILE *popen(const char *command, const char *mode) {
+    int reading;
+    if (mode[0] == 'r') reading = 1;
+    else if (mode[0] == 'w') reading = 0;
+    else {
+        errno = EINVAL;
+        return NULL;
+    }
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (!popen_table[i].stream) { slot = i; break; }
+    }
+    if (slot < 0) {
+        errno = EMFILE;
+        return NULL;
+    }
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return NULL;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        if (reading) {
+            dup2(pipefd[1], 1);
+        } else {
+            dup2(pipefd[0], 0);
+        }
+        close(pipefd[0]);
+        close(pipefd[1]);
+        char *argv[] = { "sh", "-c", (char *)command, NULL };
+        execve("/bin/sh", argv, environ);
+        _exit(127);
+    }
+    close(reading ? pipefd[1] : pipefd[0]);
+    FILE *stream = wrap_fd(reading ? pipefd[0] : pipefd[1], reading ? O_RDONLY : O_WRONLY);
+    if (!stream) {
+        close(reading ? pipefd[0] : pipefd[1]);
+        int status;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return NULL;
+    }
+    popen_table[slot].stream = stream;
+    popen_table[slot].pid = pid;
+    return stream;
+}
+int pclose(FILE *stream) {
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (popen_table[i].stream == stream) { slot = i; break; }
+    }
+    if (slot < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    pid_t pid = popen_table[slot].pid;
+    popen_table[slot].stream = NULL;
+    popen_table[slot].pid = 0;
+    fclose(stream);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
 }

@@ -139,3 +139,12 @@ char *ctime(const time_t *timer) {
     static char buffer[64];
     return ctime_r(timer, buffer);
 }
+
+clock_t clock(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return (clock_t)-1;
+    return (clock_t)(ts.tv_sec * 1000000 + ts.tv_nsec / 1000);
+}
+double difftime(time_t end, time_t start) {
+    return (double)(end - start);
+}

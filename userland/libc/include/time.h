@@ -4,6 +4,7 @@
 #include <stddef.h>
 #define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
+#define CLOCKS_PER_SEC 1000000
 struct timespec {
     time_t tv_sec;
     long tv_nsec;
@@ -21,6 +22,8 @@ struct tm {
 };
 int clock_gettime(int clock_id, struct timespec *ts);
 time_t time(time_t *timer);
+clock_t clock(void);
+double difftime(time_t end, time_t start);
 int nanosleep(const struct timespec *request, struct timespec *remain);
 struct tm *gmtime(const time_t *timer);
 struct tm *gmtime_r(const time_t *timer, struct tm *result);

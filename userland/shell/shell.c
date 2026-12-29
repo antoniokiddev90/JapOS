@@ -413,7 +413,8 @@ static int run_builtin(struct command *command) {
         printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
         printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
         printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo adduser\n");
-        printf("  cc chibicc as ld\n");
+        printf("  cc chibicc as ld pkg passwd\n");
+        printf("  pkg update|list|search|info|install|remove|upgrade manages .tar packages\n");
         printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
         return 0;
     }
@@ -551,7 +552,7 @@ static void exec_command(struct command *command) {
         _exit(errno == ENOENT ? 127 : 126);
     }
     const char *path_env = getenv("PATH");
-    if (!path_env) path_env = "/bin";
+    if (!path_env) path_env = "/bin:/usr/bin";
     char path_copy[512];
     strncpy(path_copy, path_env, sizeof(path_copy) - 1);
     path_copy[sizeof(path_copy) - 1] = 0;
@@ -717,7 +718,7 @@ static int execute_line(const char *line) {
 int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
-    if (!getenv("PATH")) setenv("PATH", "/bin", 1);
+    if (!getenv("PATH")) setenv("PATH", "/bin:/usr/bin", 1);
     positional[positional_count++] = xstrdup(argc > 0 ? argv[0] : "sh");
     if (argc > 2 && strcmp(argv[1], "-c") == 0) {
         return execute_line(argv[2]);
