@@ -487,18 +487,36 @@ def first_boot(services):
         output = session.command("nc --tls -l --cert /tmp/cert.pem --key /tmp/key.pem -w 10 8443 > /tmp/tls-server.txt < /dev/null &")
         tls_server_pid = background_pid(output)
         session.command("sleep 1")
-        deadline = time.time() + 15
-        while True:
-            try:
-                client_context = ssl.create_default_context(cafile=services.ca_cert)
-                with socket.create_connection(("127.0.0.1", TLS_FORWARD_PORT), timeout=3) as raw:
+
+        def tls_client_handshake(host, port, ca_file, attempts=5, delay=0.5):
+            # hostfwd: 127.0.0.1:TLS_FORWARD_PORT (host) -> guest:8443 (ver Session netdev)
+            last_error = None
+            for attempt in range(1, attempts + 1):
+                raw = None
+                try:
+                    raw = socket.create_connection((host, port), timeout=5.0)
+                    client_context = ssl.create_default_context(cafile=ca_file)
                     with client_context.wrap_socket(raw, server_hostname="localhost") as secure:
                         secure.sendall(b"tls-server-works\n")
-                break
-            except (OSError, ssl.SSLError):
-                if time.time() > deadline:
-                    raise
-                time.sleep(0.25)
+                    raw = None
+                    return
+                except (OSError, ssl.SSLError) as error:
+                    last_error = error
+                    if raw is not None:
+                        try:
+                            raw.close()
+                        except OSError:
+                            pass
+                    if attempt < attempts:
+                        time.sleep(delay)
+            qemu_status = session.process.poll()
+            qemu_tail = session.buffer[-2000:]
+            print("DEBUG tls handshake failed: host=%s port=%s guest_port=8443 attempts=%s qemu_status=%s" %
+                  (host, port, attempts, qemu_status))
+            print("DEBUG qemu tail:\n%s" % qemu_tail.decode(errors="replace"))
+            raise last_error
+
+        tls_client_handshake("127.0.0.1", TLS_FORWARD_PORT, services.ca_cert)
         session.command("wait; cat /tmp/tls-server.txt", "tls-server-works", timeout=30)
         output = session.command("dnsd 5353 japos.test=10.0.2.2 > /tmp/dnsd.log &")
         dns_pid = background_pid(output)
