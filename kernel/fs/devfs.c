@@ -7,7 +7,6 @@ struct dev_private {
     uint64_t partition_offset;
 };
 static const struct inode_ops devfs_ops;
-static uint64_t random_state = 0x9e3779b97f4a7c15ULL;
 static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint64_t partition_offset) {
     struct inode *inode = inode_alloc(mode, &devfs_ops);
     struct dev_private *priv = kmalloc(sizeof(*priv));
@@ -26,13 +25,6 @@ static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint
 }
 struct inode *devfs_create_root(void) {
     return dev_inode(S_IFDIR | 0755, DEV_ROOT, NULL, 0);
-}
-static uint8_t random_byte(void) {
-    random_state ^= random_state << 13;
-    random_state ^= random_state >> 7;
-    random_state ^= random_state << 17;
-    random_state ^= rdtsc();
-    return (uint8_t)(random_state >> 32);
 }
 static int dev_read(struct file *f, void *buf, size_t len) {
     struct dev_private *priv = f->inode->private;
@@ -57,7 +49,7 @@ static int dev_read(struct file *f, void *buf, size_t len) {
         memset(buf, 0, len);
         return (int)len;
     case DEV_RANDOM:
-        for (size_t i = 0; i < len; i++) out[i] = random_byte();
+        random_bytes(out, len);
         return (int)len;
     case DEV_BLOCK: {
         if (f->offset >= f->inode->size) return 0;
@@ -81,9 +73,11 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
     case DEV_SERIAL:
         serial_write(buf, len);
         return (int)len;
+    case DEV_RANDOM:
+        random_mix(buf, len);
+        return (int)len;
     case DEV_NULL:
     case DEV_ZERO:
-    case DEV_RANDOM:
         return (int)len;
     case DEV_BLOCK: {
         if (f->offset >= f->inode->size) return -ENOSPC;

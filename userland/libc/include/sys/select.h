@@ -1,10 +1,7 @@
 #ifndef SYS_SELECT_H
 #define SYS_SELECT_H
 #include <stddef.h>
-struct timeval {
-    long tv_sec;
-    long tv_usec;
-};
+#include <sys/time.h>
 typedef struct fd_set {
     unsigned char bits[128];
 } fd_set;

@@ -167,9 +167,9 @@ static int build_stack(struct address_space *as, char *const argv[], char *const
     }
     sp &= ~15ULL;
     uint64_t random_addr = sp - 16;
-    uint8_t random_bytes[16];
-    for (int i = 0; i < 16; i++) random_bytes[i] = (uint8_t)(rdtsc() >> (i % 8 * 8)) ^ (uint8_t)(i * 37);
-    write_as(as, random_addr, random_bytes, 16);
+    uint8_t at_random[16];
+    random_bytes(at_random, sizeof(at_random));
+    write_as(as, random_addr, at_random, 16);
     sp = random_addr;
     uint64_t words[300];
     int word_count = 0;

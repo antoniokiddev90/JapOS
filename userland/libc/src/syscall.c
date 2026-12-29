@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -210,6 +211,9 @@ int pivot_root(const char *new_root, const char *put_old) {
     return (int)SYS2(155, new_root, put_old);
 }
 int clock_gettime(int clock_id, struct timespec *ts) { return (int)SYS2(228, clock_id, ts); }
+ssize_t getrandom(void *buffer, size_t length, unsigned int flags) {
+    return SYS3(318, buffer, length, flags);
+}
 unsigned int sleep(unsigned int seconds) {
     struct timespec request = { (time_t)seconds, 0 };
     return nanosleep(&request, NULL) == 0 ? 0 : seconds;

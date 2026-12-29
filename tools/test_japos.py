@@ -4,6 +4,7 @@ import os
 import re
 import select
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -17,6 +18,32 @@ MONITOR = os.path.join(BUILD, "monitor.sock")
 SCREENSHOT_PPM = os.path.join(BUILD, "screenshot.ppm")
 TCP_FORWARD_PORT = 18082
 UDP_FORWARD_PORT = 18083
+TLS_FORWARD_PORT = 18084
+TLS_DIR = os.path.join(BUILD, "test-tls")
+
+
+def prepare_tls_material():
+    os.makedirs(TLS_DIR, exist_ok=True)
+    ca_key = os.path.join(TLS_DIR, "ca-key.pem")
+    ca_cert = os.path.join(TLS_DIR, "ca.pem")
+    server_key = os.path.join(TLS_DIR, "key.pem")
+    server_csr = os.path.join(TLS_DIR, "server.csr")
+    server_cert = os.path.join(TLS_DIR, "cert.pem")
+    extensions = os.path.join(TLS_DIR, "extensions.cnf")
+    with open(extensions, "w") as handle:
+        handle.write("subjectAltName=IP:10.0.2.2,DNS:localhost,DNS:japos.test\n")
+        handle.write("extendedKeyUsage=serverAuth\n")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", ca_key, "-out", ca_cert, "-days", "2",
+                    "-subj", "/CN=JapOS Test CA"], check=True, capture_output=True)
+    subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", server_key, "-out", server_csr,
+                    "-subj", "/CN=localhost"], check=True, capture_output=True)
+    subprocess.run(["openssl", "x509", "-req", "-in", server_csr, "-CA", ca_cert,
+                    "-CAkey", ca_key, "-CAcreateserial", "-out", server_cert,
+                    "-days", "2", "-extfile", extensions],
+                   check=True, capture_output=True)
+    return ca_cert, server_cert, server_key
 
 
 def prepare_disk():
@@ -36,6 +63,21 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/redirect-secure":
+            self.send_response(302)
+            self.send_header("Location", "/secure.txt")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path in ("/ca.pem", "/cert.pem", "/key.pem"):
+            with open(os.path.join(TLS_DIR, self.path[1:]), "rb") as handle:
+                body = handle.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-pem-file")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/hello.txt")
@@ -57,6 +99,7 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         bodies = {
             "/hello.txt": b"hello-over-tcp\n",
             "/dns.txt": b"dns-udp-works\n",
+            "/secure.txt": b"https-works\n",
         }
         body = bodies.get(self.path)
         if body is None:
@@ -73,16 +116,50 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
 
 class HostServices:
     def __init__(self):
+        self.ca_cert, self.server_cert, self.server_key = prepare_tls_material()
         self.http = http.server.ThreadingHTTPServer(("0.0.0.0", 0), HttpHandler)
         self.http_port = self.http.server_address[1]
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.https = http.server.ThreadingHTTPServer(("0.0.0.0", 0), HttpHandler)
+        self.https_port = self.https.server_address[1]
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self.server_cert, self.server_key)
+        self.https.socket = context.wrap_socket(self.https.socket, server_side=True)
+        self.https_thread = threading.Thread(target=self.https.serve_forever, daemon=True)
+        self.tls_echo_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.tls_echo_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.tls_echo_listener.bind(("0.0.0.0", 0))
+        self.tls_echo_listener.listen(4)
+        self.tls_echo_port = self.tls_echo_listener.getsockname()[1]
+        self.tls_context = context
+        self.tls_echo_thread = threading.Thread(target=self.tls_echo_loop, daemon=True)
+
+    def tls_echo_loop(self):
+        while True:
+            try:
+                connection, _ = self.tls_echo_listener.accept()
+            except OSError:
+                return
+            try:
+                with self.tls_context.wrap_socket(connection, server_side=True) as secure:
+                    data = secure.recv(4096)
+                    if data:
+                        secure.sendall(b"tls-client-works\n")
+            except (OSError, ssl.SSLError):
+                pass
 
     def start(self):
         self.http_thread.start()
+        self.https_thread.start()
+        self.tls_echo_thread.start()
 
     def close(self):
         self.http.shutdown()
         self.http.server_close()
+        self.https.shutdown()
+        self.https.server_close()
+        self.tls_echo_listener.close()
 
 
 class Session:
@@ -94,6 +171,7 @@ class Session:
             [
                 "qemu-system-x86_64",
                 "-m", "256M",
+                "-cpu", "qemu64,+rdrand,+rdseed",
                 "-cdrom", os.path.join(BUILD, "japos.iso"),
                 "-serial", "stdio",
                 "-display", "none",
@@ -102,8 +180,8 @@ class Session:
                 "-device", "ahci,id=ahci0",
                 "-device", "ide-hd,drive=disk0,bus=ahci0.0",
                 "-netdev",
-                "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081" %
-                (TCP_FORWARD_PORT, UDP_FORWARD_PORT),
+                "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
+                (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
                 "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
             ],
             stdin=subprocess.PIPE,
@@ -187,7 +265,7 @@ def first_boot(services):
         boot = session.read_until("login: ", timeout=45)
         print(boot, end="")
         for needle in ["JapOS 1.0", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
-                       "net: IPv4 stack ready", "e1000: Intel 100e",
+                       "net: IPv4 stack ready", "e1000: Intel 100e", "random: ChaCha20 CSPRNG seeded from RDSEED/RDRAND",
                        "eth0: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
                        "init: JapOS init started (pid 1)"]:
             if needle not in boot:
@@ -209,6 +287,43 @@ def first_boot(services):
         session.command("wget -q -O /tmp/redirect.txt http://10.0.2.2:%d/redirect" %
                         services.http_port)
         session.command("cat /tmp/redirect.txt", "hello-over-tcp")
+        session.command("ls -l /etc/ssl/certs", "ca-certificates.crt")
+        session.command("wget -q -O /tmp/ca.pem http://10.0.2.2:%d/ca.pem" % services.http_port)
+        session.command("cp /tmp/ca.pem /root/ca.pem")
+        session.command("wget -O /tmp/secure.txt --ca-certificate=/tmp/ca.pem https://10.0.2.2:%d/secure.txt" %
+                        services.https_port, "TLS handshake succeeded: TLSv1.3")
+        session.command("cat /tmp/secure.txt", "https-works")
+        session.command("wget -q -O /tmp/secure-chunked.txt --ca-certificate=/tmp/ca.pem https://10.0.2.2:%d/chunked.txt" %
+                        services.https_port)
+        session.command("cat /tmp/secure-chunked.txt", "chunked-http-works")
+        session.command("wget -q -O /tmp/secure-redirect.txt --ca-certificate=/tmp/ca.pem https://10.0.2.2:%d/redirect-secure" %
+                        services.https_port)
+        session.command("cat /tmp/secure-redirect.txt", "https-works")
+        session.command("wget -O /tmp/untrusted.txt https://10.0.2.2:%d/secure.txt" %
+                        services.https_port, "certificate verification failed")
+        session.command("wget -q -O /tmp/insecure.txt --no-check-certificate https://10.0.2.2:%d/secure.txt" %
+                        services.https_port)
+        session.command("cat /tmp/insecure.txt", "https-works")
+        session.command("echo hello-tls | nc --tls --cafile /tmp/ca.pem -w 5 10.0.2.2 %d" %
+                        services.tls_echo_port, "tls-client-works")
+        session.command("wget -q -O /tmp/cert.pem http://10.0.2.2:%d/cert.pem" % services.http_port)
+        session.command("wget -q -O /tmp/key.pem http://10.0.2.2:%d/key.pem" % services.http_port)
+        output = session.command("nc --tls -l --cert /tmp/cert.pem --key /tmp/key.pem -w 10 8443 > /tmp/tls-server.txt < /dev/null &")
+        tls_server_pid = background_pid(output)
+        session.command("sleep 1")
+        deadline = time.time() + 15
+        while True:
+            try:
+                client_context = ssl.create_default_context(cafile=services.ca_cert)
+                with socket.create_connection(("127.0.0.1", TLS_FORWARD_PORT), timeout=3) as raw:
+                    with client_context.wrap_socket(raw, server_hostname="localhost") as secure:
+                        secure.sendall(b"tls-server-works\n")
+                break
+            except (OSError, ssl.SSLError):
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.25)
+        session.command("wait; cat /tmp/tls-server.txt", "tls-server-works", timeout=30)
         output = session.command("dnsd 5353 japos.test=10.0.2.2 > /tmp/dnsd.log &")
         dns_pid = background_pid(output)
         session.command("sleep 1; echo nameserver 127.0.0.1:5353 > /etc/resolv.conf")
@@ -311,6 +426,10 @@ def second_boot(services):
         session.command("wget -q -O /tmp/after-switch-http.txt http://10.0.2.2:%d/hello.txt" %
                         services.http_port)
         session.command("cat /tmp/after-switch-http.txt", "hello-over-tcp")
+        session.command("wget -q -O /tmp/after-switch-https.txt --ca-certificate=/root/ca.pem https://10.0.2.2:%d/secure.txt" %
+                        services.https_port)
+        session.command("cat /tmp/after-switch-https.txt", "https-works")
+        session.command("ls -l /etc/ssl/certs", "ca-certificates.crt")
         session.command("echo after-switch-works > /root/after-switch.txt")
         session.command("cat /root/after-switch.txt", "after-switch-works")
         session.send("exit\n")

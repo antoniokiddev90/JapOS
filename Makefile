@@ -10,12 +10,18 @@ KERNEL_S := $(shell find kernel -name '*.S')
 KERNEL_OBJ := $(patsubst %.c,build/%.o,$(KERNEL_C)) $(patsubst %.S,build/%.o,$(KERNEL_S))
 LIBC_C := $(shell find userland/libc/src -name '*.c')
 LIBC_OBJ := $(patsubst %.c,build/%.o,$(LIBC_C))
+MBEDTLS_C := $(wildcard userland/mbedtls/library/*.c)
+MBEDTLS_OBJ := $(patsubst %.c,build/%.o,$(MBEDTLS_C))
+MBEDTLS_HEADERS := $(shell find userland/mbedtls/include -name '*.h') userland/mbedtls/configs/japos_config.h
+MBEDTLS_CFLAGS := $(USER_CFLAGS) -Os -ffunction-sections -fdata-sections -Iuserland/mbedtls/include -Iuserland/mbedtls/library -Iuserland/mbedtls/configs -DMBEDTLS_CONFIG_FILE='"japos_config.h"'
+TLS_CFLAGS := $(USER_CFLAGS) -Iuserland/tls -Iuserland/mbedtls/include -Iuserland/mbedtls/configs -DMBEDTLS_CONFIG_FILE='"japos_config.h"'
 UTIL_SRC := $(wildcard userland/utils/*.c)
 UTIL_BIN := $(patsubst userland/utils/%.c,build/bin/%,$(UTIL_SRC))
 USER_BIN := build/bin/init build/bin/shell build/bin/edit $(UTIL_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
 LIBC_HEADERS := $(shell find userland/libc/include -name '*.h')
 QEMU_NET := -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56
+QEMU_CPU := -cpu qemu64,+rdrand,+rdseed
 
 .PHONY: all kernel userland initrd iso run run-disk clean
 all: iso
@@ -52,6 +58,18 @@ build/libc.a: $(LIBC_OBJ)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $(LIBC_OBJ)
 
+build/userland/mbedtls/library/%.o: userland/mbedtls/library/%.c $(MBEDTLS_HEADERS) $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(MBEDTLS_CFLAGS) -c $< -o $@
+
+build/libmbedtls.a: $(MBEDTLS_OBJ)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(MBEDTLS_OBJ)
+
+build/tls/japos_tls.o: userland/tls/japos_tls.c userland/tls/japos_tls.h $(MBEDTLS_HEADERS) $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
 build/bin/init: userland/init/init.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/init.o
@@ -67,12 +85,22 @@ build/bin/edit: userland/editor/editor.c build/crt0.o build/libc.a userland/link
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/editor.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/editor.o build/libc.a
 
+build/bin/wget: userland/utils/wget.c build/crt0.o build/libc.a build/libmbedtls.a build/tls/japos_tls.o userland/linker.ld userland/tls/japos_tls.h $(LIBC_HEADERS) $(MBEDTLS_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/wget.o
+	$(LD) -T userland/linker.ld --gc-sections -o $@ build/crt0.o build/utils/wget.o build/tls/japos_tls.o build/libmbedtls.a build/libc.a
+
+build/bin/nc: userland/utils/nc.c build/crt0.o build/libc.a build/libmbedtls.a build/tls/japos_tls.o userland/linker.ld userland/tls/japos_tls.h $(LIBC_HEADERS) $(MBEDTLS_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(TLS_CFLAGS) -ffunction-sections -fdata-sections -c $< -o build/utils/nc.o
+	$(LD) -T userland/linker.ld --gc-sections -o $@ build/crt0.o build/utils/nc.o build/tls/japos_tls.o build/libmbedtls.a build/libc.a
+
 build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@) build/utils
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts
+build/initrd.tar: $(USER_BIN) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/ssl/certs/ca-certificates.crt
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg
@@ -82,10 +110,10 @@ build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg
 	grub-mkrescue -o $@ iso
 
 run: build/japos.iso
-	qemu-system-x86_64 -m 256M -cdrom build/japos.iso -serial stdio -display none $(QEMU_NET)
+	qemu-system-x86_64 -m 256M $(QEMU_CPU) -cdrom build/japos.iso -serial stdio -display none $(QEMU_NET)
 
 run-disk: build/japos.iso build/disk.img
-	qemu-system-x86_64 -m 256M -cdrom build/japos.iso -serial stdio -display none -drive file=build/disk.img,format=raw,if=none,id=disk0 -device ahci,id=ahci0 -device ide-hd,drive=disk0,bus=ahci0.0 $(QEMU_NET)
+	qemu-system-x86_64 -m 256M $(QEMU_CPU) -cdrom build/japos.iso -serial stdio -display none -drive file=build/disk.img,format=raw,if=none,id=disk0 -device ahci,id=ahci0 -device ide-hd,drive=disk0,bus=ahci0.0 $(QEMU_NET)
 
 build/disk.img:
 	@mkdir -p build

@@ -226,3 +226,19 @@ int system(const char *command) {
     }
     return status;
 }
+#include <inttypes.h>
+intmax_t imaxabs(intmax_t value) {
+    return value < 0 ? -value : value;
+}
+imaxdiv_t imaxdiv(intmax_t numerator, intmax_t denominator) {
+    imaxdiv_t result;
+    result.quot = numerator / denominator;
+    result.rem = numerator % denominator;
+    return result;
+}
+intmax_t strtoimax(const char *text, char **end, int base) {
+    return strtoll(text, end, base);
+}
+uintmax_t strtoumax(const char *text, char **end, int base) {
+    return strtoull(text, end, base);
+}

@@ -517,4 +517,8 @@ void exception_dispatch(regs_t *regs);
 
 int64_t wall_time_seconds(void);
 void wall_time_set(int64_t seconds);
+void random_init(void);
+void random_bytes(void *buffer, size_t length);
+void random_mix(const void *data, size_t length);
+int random_source_hardware(void);
 #endif

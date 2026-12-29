@@ -657,3 +657,14 @@ int sscanf(const char *str, const char *fmt, ...) {
     va_end(ap);
     return result;
 }
+void setbuf(FILE *stream, char *buffer) {
+    (void)stream;
+    (void)buffer;
+}
+int setvbuf(FILE *stream, char *buffer, int mode, size_t size) {
+    (void)stream;
+    (void)buffer;
+    (void)mode;
+    (void)size;
+    return 0;
+}

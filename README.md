@@ -31,7 +31,11 @@ editor, networking stack and 40 standalone command-line utilities.
 - TAR initrd root filesystem, procfs, devfs, tmpfs and a read/write ext2
   implementation with direct, single, double and triple indirect blocks,
   hard links and fast/block symlinks
-- 89 system calls through int 0x80
+- 90 system calls through int 0x80, including getrandom
+- Kernel ChaCha20 CSPRNG behind getrandom, /dev/random and /dev/urandom,
+  seeded from RDSEED/RDRAND when available and from timing jitter
+- Mbed TLS 3.6.8 port with TLS 1.2 and TLS 1.3, X.509 verification, SNI and
+  ALPN, used under the Apache License 2.0
 - Static libc with stdio, printf/scanf families, malloc, string, ctype,
   stdlib, unistd, dirent, signal, termios, time, sockets and DNS resolution
 - init with /etc/rc execution, zombie reaping, login against /etc/passwd,
@@ -88,14 +92,21 @@ Useful network commands after login:
     ping -c 4 10.0.2.2
     ping -c 4 localhost
     wget http://10.0.2.2:8000/file.txt
-    wget -O - http://example.com/
+    wget -O - https://example.com/
+    wget --ca-certificate=/root/ca.pem https://10.0.2.2:8443/file.txt
     nc -l 8080
     nc 10.0.2.2 8000
+    nc --tls example.com 443
+    nc --tls -l --cert /root/cert.pem --key /root/key.pem 8443
     dnsd 5353 japos.test=10.0.2.2
 
-wget implements HTTP/1.1 GET requests, Host headers, explicit ports,
-Content-Length bodies, chunked transfer encoding and common redirects.
-HTTPS is not supported by the basic stack and is reported as an error.
+wget implements HTTP/1.1 and HTTPS GET requests, Host headers, explicit
+ports, Content-Length bodies, chunked transfer encoding and common redirects
+between http and https URLs. HTTPS uses Mbed TLS 3.6.8 with TLS 1.2 or
+TLS 1.3, SNI, ALPN http/1.1 and certificate verification against
+/etc/ssl/certs/ca-certificates.crt by default. Use --ca-certificate=file for
+a private CA and --no-check-certificate only for testing. nc --tls is a TLS
+client, and nc --tls -l with --cert and --key is a TLS server.
 
 ## Install to an ext2 disk
 
@@ -197,24 +208,33 @@ debugfs checks and a clean e2fsck run.
 - kernel/drivers: serial, keyboard, PCI, AHCI, ATA, e1000, block layer
 - kernel/net: Ethernet, ARP, IPv4, ICMP, UDP, TCP and socket layer
 - kernel/syscall: system call dispatch
-- kernel/lib: string functions, kernel printf, framebuffer console
+- kernel/lib: string functions, kernel printf, framebuffer console, ChaCha20 CSPRNG
 - userland/libc: static C library, crt0, sockets and resolver
 - userland/init: PID 1, login, rc execution and switch-root probing
 - userland/shell: command shell
 - userland/utils: standalone utilities, including network and install tools
 - userland/editor: full-screen text editor
+- userland/mbedtls: vendored Mbed TLS 3.6.8, unmodified upstream files
+- userland/tls: JapOS socket and entropy glue for Mbed TLS
 - fonts: embedded 8x16 bitmap font
-- etc: passwd, group, motd, issue, rc, resolv.conf and hosts files copied
-  into the initrd
+- etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
+  root CA bundle in ssl/certs, copied into the initrd
 - tools: QEMU integration test suite
 
 ## Current limits
 
 - IPv4 only, with one Ethernet interface named eth0 plus loopback
 - Basic TCP implementation intended for local and QEMU networking tests
-- HTTP only in wget; no TLS implementation
+- No DTLS, no TLS client-certificate requirement on the nc server, and the
+  CA bundle is a static snapshot that must be refreshed for new roots
 - Plaintext passwords in /etc/passwd for the test accounts
 
 ## License
 
 JapOS is released under the MIT License. See the LICENSE file for details.
+
+Mbed TLS 3.6.8 in userland/mbedtls is used under the Apache License,
+Version 2.0. Its upstream license text is preserved in
+userland/mbedtls/LICENSE. The Mozilla root CA bundle is licensed under the
+Mozilla Public License, Version 2.0. See the NOTICE file for third-party
+attribution.

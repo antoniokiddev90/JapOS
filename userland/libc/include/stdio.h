@@ -48,6 +48,8 @@ int getc(FILE *stream);
 int getchar(void);
 int ungetc(int c, FILE *stream);
 int fflush(FILE *stream);
+void setbuf(FILE *stream, char *buffer);
+int setvbuf(FILE *stream, char *buffer, int mode, size_t size);
 int fseek(FILE *stream, long offset, int whence);
 long ftell(FILE *stream);
 void rewind(FILE *stream);

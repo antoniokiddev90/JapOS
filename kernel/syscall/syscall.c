@@ -2,7 +2,7 @@
 #include "net.h"
 
 void syscall_init(void) {
-    kprintf("syscall: int 0x80 interface ready, 89 calls implemented\n");
+    kprintf("syscall: int 0x80 interface ready, 90 calls implemented\n");
 }
 static struct file *get_file(int fd) {
     if (fd < 0 || fd >= MAX_FDS) return NULL;
@@ -1166,6 +1166,14 @@ void syscall_dispatch(regs_t *regs) {
         break;
     case 288: result = sys_accept(regs, (int)regs->r10); break;
     case 293: result = sys_pipe(regs, (int)regs->rsi); break;
+    case 318: {
+        if (regs->rdx & ~3ULL) { result = -EINVAL; break; }
+        if (regs->rsi > 1048576) { result = -EINVAL; break; }
+        if (touch_user_write((void *)regs->rdi, regs->rsi) != 0) { result = -EFAULT; break; }
+        random_bytes((void *)regs->rdi, regs->rsi);
+        result = (int64_t)regs->rsi;
+        break;
+    }
     case 400: {
         uint64_t old_brk = current_task->as->brk;
         regs->rdi = old_brk + regs->rdi;

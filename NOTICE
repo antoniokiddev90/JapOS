@@ -1,0 +1,35 @@
+JapOS
+Copyright (c) 2026 Antonio (antoniokiddev90)
+Licensed under the MIT License. See the LICENSE file.
+
+Third-party components
+======================
+
+Mbed TLS 3.6.8
+--------------
+Copyright The Mbed TLS Contributors
+
+JapOS includes Mbed TLS 3.6.8 in userland/mbedtls. Mbed TLS is offered
+under a dual Apache-2.0 OR GPL-2.0-or-later license. JapOS uses Mbed TLS
+under the Apache License, Version 2.0. The complete upstream license text
+is preserved in userland/mbedtls/LICENSE, and the SPDX license identifiers
+and copyright notices in the upstream source files are preserved unchanged.
+
+Upstream release: https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8
+Release archive: mbedtls-3.6.8.tar.bz2
+SHA-256: bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+
+The vendored upstream include and library files are unmodified. JapOS adds
+its own configuration in userland/mbedtls/configs/japos_config.h and its own
+platform and socket glue in userland/tls, kernel/lib/random.c and the JapOS
+libc. Those JapOS additions are licensed under the MIT License.
+
+Mozilla root CA certificates
+----------------------------
+Copyright Mozilla Contributors
+
+etc/ssl/certs/ca-certificates.crt is the Mozilla root CA certificate bundle
+as packaged by Debian/Ubuntu ca-certificates 20260816ubuntu0.24.04.2. The
+Mozilla certificate data is licensed under the Mozilla Public License,
+Version 2.0. The bundle is included unmodified so that wget and nc can verify
+TLS certificates by default.

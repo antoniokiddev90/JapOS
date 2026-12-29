@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 time_t time(time_t *timer) {
@@ -24,7 +25,17 @@ static void civil_from_days(long days, int *year, int *month, int *day) {
     *month = (int)m;
     *day = (int)d;
 }
-struct tm *gmtime(const time_t *timer) {
+int gettimeofday(struct timeval *tv, struct timezone *tz) {
+    (void)tz;
+    if (!tv) return -1;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    tv->tv_sec = ts.tv_sec;
+    tv->tv_usec = ts.tv_nsec / 1000;
+    return 0;
+}
+struct tm *gmtime_r(const time_t *timer, struct tm *result) {
+    if (!timer || !result) return NULL;
     time_t value = *timer;
     long days = (long)(value / 86400);
     long seconds = (long)(value % 86400);
@@ -34,17 +45,23 @@ struct tm *gmtime(const time_t *timer) {
     }
     int year, month, day;
     civil_from_days(days, &year, &month, &day);
-    tm_storage.tm_year = year - 1900;
-    tm_storage.tm_mon = month - 1;
-    tm_storage.tm_mday = day;
-    tm_storage.tm_hour = (int)(seconds / 3600);
-    tm_storage.tm_min = (int)((seconds % 3600) / 60);
-    tm_storage.tm_sec = (int)(seconds % 60);
-    tm_storage.tm_wday = (int)((days + 4) % 7);
-    if (tm_storage.tm_wday < 0) tm_storage.tm_wday += 7;
-    tm_storage.tm_yday = 0;
-    tm_storage.tm_isdst = 0;
-    return &tm_storage;
+    result->tm_year = year - 1900;
+    result->tm_mon = month - 1;
+    result->tm_mday = day;
+    result->tm_hour = (int)(seconds / 3600);
+    result->tm_min = (int)((seconds % 3600) / 60);
+    result->tm_sec = (int)(seconds % 60);
+    result->tm_wday = (int)((days + 4) % 7);
+    if (result->tm_wday < 0) result->tm_wday += 7;
+    result->tm_yday = 0;
+    result->tm_isdst = 0;
+    return result;
+}
+struct tm *gmtime(const time_t *timer) {
+    return gmtime_r(timer, &tm_storage);
+}
+struct tm *localtime_r(const time_t *timer, struct tm *result) {
+    return gmtime_r(timer, result);
 }
 struct tm *localtime(const time_t *timer) {
     return gmtime(timer);
