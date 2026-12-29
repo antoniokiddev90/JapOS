@@ -412,7 +412,7 @@ static int run_builtin(struct command *command) {
         printf("  ui starts the graphical desktop (/bin/ui); japos-ui is the legacy text UI\n");
         printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
         printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
-        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo\n");
+        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo adduser\n");
         printf("  cc chibicc as ld\n");
         printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
         return 0;

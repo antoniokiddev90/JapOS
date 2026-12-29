@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
         print_file("/etc/issue");
         char username[128];
         char password[128];
-        printf("login: ");
+        printf("login (or 'new' to create an account): ");
         fflush(stdout);
         if (!fgets(username, sizeof(username), stdin)) {
             clearerr(stdin);
@@ -254,6 +254,27 @@ int main(int argc, char **argv) {
         }
         username[strcspn(username, "\r\n")] = 0;
         if (!username[0]) continue;
+        if (strcmp(username, "new") == 0 || strcmp(username, "adduser") == 0) {
+            char newname[64]; char newpass[64];
+            printf("New username: "); fflush(stdout);
+            if (!fgets(newname, sizeof(newname), stdin)) { clearerr(stdin); continue; }
+            newname[strcspn(newname, "\r\n")] = 0;
+            printf("New password: "); fflush(stdout);
+            if (!fgets(newpass, sizeof(newpass), stdin)) { clearerr(stdin); continue; }
+            newpass[strcspn(newpass, "\r\n")] = 0;
+            if (newname[0] && newpass[0]) {
+                pid_t cpid = fork();
+                if (cpid == 0) {
+                    char *av[] = { "/bin/adduser", newname, newpass, NULL };
+                    execve("/bin/adduser", av, environ);
+                    _exit(127);
+                }
+                if (cpid > 0) { int st2; while (waitpid(cpid, &st2, 0) < 0 && errno == EINTR) {} }
+            } else {
+                printf("adduser: empty name/password\n");
+            }
+            continue;
+        }
         printf("password: ");
         fflush(stdout);
         struct termios original;
