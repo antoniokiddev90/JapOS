@@ -24,7 +24,9 @@ cp etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts "$st
 cp etc/ssl/certs/ca-certificates.crt "$stage/etc/ssl/certs/"
 find "$stage/bin" -maxdepth 1 -type f -exec chmod 755 {} +
 find "$stage/usr/apps" -maxdepth 1 -type f -exec chmod 755 {} +
-chmod 644 "$stage/bin/include/"* "$stage/etc/"* "$stage/etc/ssl/certs/ca-certificates.crt" "$stage/usr/lib/"*
+find "$stage/bin/include" -maxdepth 1 -type f -exec chmod 644 {} +
+find "$stage/etc" -type f -exec chmod 644 {} +
+find "$stage/usr/lib" -maxdepth 1 -type f -exec chmod 644 {} +
 find "$stage/usr/include" -type d -exec chmod 755 {} +
 find "$stage/usr/include" -type f -exec chmod 644 {} +
 chmod 1777 "$stage/tmp"

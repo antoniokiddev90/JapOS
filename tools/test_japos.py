@@ -162,28 +162,50 @@ class HostServices:
         self.tls_echo_listener.close()
 
 
+def ovmf_args():
+    code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+    vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+    if not os.path.exists(code) or not os.path.exists(vars_src):
+        return []
+    # Use OVMF when BIOS grub (i386-pc) is unavailable or when explicitly requested.
+    force = os.environ.get("JAPOS_UEFI") == "1"
+    has_bios_grub = os.path.isdir("/usr/lib/grub/i386-pc")
+    if not force and has_bios_grub:
+        return []
+    vars_copy = os.path.join(BUILD, "OVMF_VARS.fd")
+    if not os.path.exists(vars_copy):
+        with open(vars_src, "rb") as src, open(vars_copy, "wb") as dst:
+            dst.write(src.read())
+    return [
+        "-drive", "if=pflash,format=raw,readonly=on,file=" + code,
+        "-drive", "if=pflash,format=raw,file=" + vars_copy,
+    ]
+
+
 class Session:
     def __init__(self, label):
         if os.path.exists(MONITOR):
             os.unlink(MONITOR)
         self.label = label
+        cmd = [
+            "qemu-system-x86_64",
+            "-m", "256M",
+            "-cpu", "qemu64,+rdrand,+rdseed",
+        ] + ovmf_args() + [
+            "-cdrom", os.path.join(BUILD, "japos.iso"),
+            "-serial", "stdio",
+            "-display", "none",
+            "-monitor", "unix:" + MONITOR + ",server,nowait",
+            "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
+            "-device", "ahci,id=ahci0",
+            "-device", "ide-hd,drive=disk0,bus=ahci0.0",
+            "-netdev",
+            "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
+            (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
+            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
+        ]
         self.process = subprocess.Popen(
-            [
-                "qemu-system-x86_64",
-                "-m", "256M",
-                "-cpu", "qemu64,+rdrand,+rdseed",
-                "-cdrom", os.path.join(BUILD, "japos.iso"),
-                "-serial", "stdio",
-                "-display", "none",
-                "-monitor", "unix:" + MONITOR + ",server,nowait",
-                "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
-                "-device", "ahci,id=ahci0",
-                "-device", "ide-hd,drive=disk0,bus=ahci0.0",
-                "-netdev",
-                "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
-                (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
-                "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
-            ],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -465,18 +487,36 @@ def first_boot(services):
         output = session.command("nc --tls -l --cert /tmp/cert.pem --key /tmp/key.pem -w 10 8443 > /tmp/tls-server.txt < /dev/null &")
         tls_server_pid = background_pid(output)
         session.command("sleep 1")
-        deadline = time.time() + 15
-        while True:
-            try:
-                client_context = ssl.create_default_context(cafile=services.ca_cert)
-                with socket.create_connection(("127.0.0.1", TLS_FORWARD_PORT), timeout=3) as raw:
+
+        def tls_client_handshake(host, port, ca_file, attempts=5, delay=0.5):
+            # hostfwd: 127.0.0.1:TLS_FORWARD_PORT (host) -> guest:8443 (ver Session netdev)
+            last_error = None
+            for attempt in range(1, attempts + 1):
+                raw = None
+                try:
+                    raw = socket.create_connection((host, port), timeout=5.0)
+                    client_context = ssl.create_default_context(cafile=ca_file)
                     with client_context.wrap_socket(raw, server_hostname="localhost") as secure:
                         secure.sendall(b"tls-server-works\n")
-                break
-            except (OSError, ssl.SSLError):
-                if time.time() > deadline:
-                    raise
-                time.sleep(0.25)
+                    raw = None
+                    return
+                except (OSError, ssl.SSLError) as error:
+                    last_error = error
+                    if raw is not None:
+                        try:
+                            raw.close()
+                        except OSError:
+                            pass
+                    if attempt < attempts:
+                        time.sleep(delay)
+            qemu_status = session.process.poll()
+            qemu_tail = session.buffer[-2000:]
+            print("DEBUG tls handshake failed: host=%s port=%s guest_port=8443 attempts=%s qemu_status=%s" %
+                  (host, port, attempts, qemu_status))
+            print("DEBUG qemu tail:\n%s" % qemu_tail.decode(errors="replace"))
+            raise last_error
+
+        tls_client_handshake("127.0.0.1", TLS_FORWARD_PORT, services.ca_cert)
         session.command("wait; cat /tmp/tls-server.txt", "tls-server-works", timeout=30)
         output = session.command("dnsd 5353 japos.test=10.0.2.2 > /tmp/dnsd.log &")
         dns_pid = background_pid(output)
