@@ -193,3 +193,7 @@ debugfs checks and a clean e2fsck run.
 - Basic TCP implementation intended for local and QEMU networking tests
 - HTTP only in wget; no TLS implementation
 - Plaintext passwords in /etc/passwd for the test accounts
+
+## License
+
+JapOS is released under the MIT License. See the LICENSE file for details.
