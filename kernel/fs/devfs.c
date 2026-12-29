@@ -1,0 +1,190 @@
+#include "kernel.h"
+
+enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK };
+struct dev_private {
+    int kind;
+    struct blkdev *blk;
+    uint64_t partition_offset;
+};
+static const struct inode_ops devfs_ops;
+static uint64_t random_state = 0x9e3779b97f4a7c15ULL;
+static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint64_t partition_offset) {
+    struct inode *inode = inode_alloc(mode, &devfs_ops);
+    struct dev_private *priv = kmalloc(sizeof(*priv));
+    memset(priv, 0, sizeof(*priv));
+    priv->kind = kind;
+    priv->blk = blk;
+    priv->partition_offset = partition_offset;
+    inode->private = priv;
+    inode->persistent = 1;
+    inode->dev_id = 3;
+    inode->ino = 200000 + (uint64_t)kind * 100 + (blk ? (uint64_t)(blk->name[2] - 'a') : 0);
+    inode->uid = 0;
+    inode->gid = 0;
+    if (blk) inode->size = blk->sectors * blk->sector_size - partition_offset;
+    return inode;
+}
+struct inode *devfs_create_root(void) {
+    return dev_inode(S_IFDIR | 0755, DEV_ROOT, NULL, 0);
+}
+static uint8_t random_byte(void) {
+    random_state ^= random_state << 13;
+    random_state ^= random_state >> 7;
+    random_state ^= random_state << 17;
+    random_state ^= rdtsc();
+    return (uint8_t)(random_state >> 32);
+}
+static int dev_read(struct file *f, void *buf, size_t len) {
+    struct dev_private *priv = f->inode->private;
+    uint8_t *out = buf;
+    switch (priv->kind) {
+    case DEV_TTY:
+    case DEV_KBD:
+        return console_read(buf, len, (f->flags & O_NONBLOCK) != 0);
+    case DEV_SERIAL: {
+        size_t count = 0;
+        while (count < len) {
+            int c = serial_getc();
+            if (c < 0) break;
+            out[count++] = (uint8_t)c;
+        }
+        if (count == 0 && !(f->flags & O_NONBLOCK)) return console_read(buf, len, 0);
+        return count ? (int)count : -EAGAIN;
+    }
+    case DEV_NULL:
+        return 0;
+    case DEV_ZERO:
+        memset(buf, 0, len);
+        return (int)len;
+    case DEV_RANDOM:
+        for (size_t i = 0; i < len; i++) out[i] = random_byte();
+        return (int)len;
+    case DEV_BLOCK: {
+        if (f->offset >= f->inode->size) return 0;
+        if (len > f->inode->size - f->offset) len = (size_t)(f->inode->size - f->offset);
+        int result = blkdev_read(priv->blk, priv->partition_offset + f->offset, buf, len);
+        if (result != 0) return result;
+        f->offset += len;
+        return (int)len;
+    }
+    default:
+        return -EINVAL;
+    }
+}
+static int dev_write(struct file *f, const void *buf, size_t len) {
+    struct dev_private *priv = f->inode->private;
+    switch (priv->kind) {
+    case DEV_TTY:
+    case DEV_KBD:
+        console_write(buf, len);
+        return (int)len;
+    case DEV_SERIAL:
+        serial_write(buf, len);
+        return (int)len;
+    case DEV_NULL:
+    case DEV_ZERO:
+    case DEV_RANDOM:
+        return (int)len;
+    case DEV_BLOCK: {
+        if (f->offset >= f->inode->size) return -ENOSPC;
+        if (len > f->inode->size - f->offset) len = (size_t)(f->inode->size - f->offset);
+        int result = blkdev_write(priv->blk, priv->partition_offset + f->offset, buf, len);
+        if (result != 0) return result;
+        f->offset += len;
+        return (int)len;
+    }
+    default:
+        return -EINVAL;
+    }
+}
+static const struct { const char *name; int kind; } dev_entries[] = {
+    { "tty", DEV_TTY }, { "console", DEV_TTY }, { "null", DEV_NULL }, { "zero", DEV_ZERO },
+    { "random", DEV_RANDOM }, { "urandom", DEV_RANDOM }, { "kbd", DEV_KBD }, { "ttyS0", DEV_SERIAL }
+};
+static int dev_readdir(struct file *f, uint64_t index, char *name, uint64_t *ino, uint8_t *type) {
+    if (index == 0 || index == 1) {
+        strcpy(name, index == 0 ? "." : "..");
+        *ino = f->inode->ino;
+        *type = 4;
+        return 0;
+    }
+    uint64_t current = 2;
+    for (size_t i = 0; i < sizeof(dev_entries) / sizeof(dev_entries[0]); i++) {
+        if (current == index) {
+            strcpy(name, dev_entries[i].name);
+            *ino = 200000 + (uint64_t)dev_entries[i].kind * 100;
+            *type = 2;
+            return 0;
+        }
+        current++;
+    }
+    for (struct blkdev *blk = blkdev_first(); blk; blk = blk->next) {
+        if (current == index) {
+            strcpy(name, blk->name);
+            *ino = 200700 + (uint64_t)(blk->name[2] - 'a');
+            *type = 6;
+            return 0;
+        }
+        current++;
+        if (current == index) {
+            ksnprintf(name, 256, "%s1", blk->name);
+            *ino = 200800 + (uint64_t)(blk->name[2] - 'a');
+            *type = 6;
+            return 0;
+        }
+        current++;
+    }
+    return -1;
+}
+static struct inode *dev_lookup(struct inode *dir, const char *name) {
+    (void)dir;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        inode_get(dir);
+        return dir;
+    }
+    for (size_t i = 0; i < sizeof(dev_entries) / sizeof(dev_entries[0]); i++) {
+        if (strcmp(name, dev_entries[i].name) == 0) {
+            return dev_inode(S_IFCHR | 0666, dev_entries[i].kind, NULL, 0);
+        }
+    }
+    struct blkdev *blk = blkdev_find(name);
+    if (blk) return dev_inode(S_IFBLK | 0660, DEV_BLOCK, blk, 0);
+    size_t len = strlen(name);
+    if (len == 4 && name[3] == '1') {
+        char base[4] = { name[0], name[1], name[2], 0 };
+        blk = blkdev_find(base);
+        if (blk) {
+            uint8_t mbr[512];
+            uint64_t offset = 0;
+            if (blk->read_sectors(blk, 0, 1, mbr) == 0 && mbr[510] == 0x55 && mbr[511] == 0xaa) {
+                uint32_t lba = *(uint32_t *)(mbr + 446 + 8);
+                if (lba) offset = (uint64_t)lba * 512;
+            }
+            return dev_inode(S_IFBLK | 0660, DEV_BLOCK, blk, offset);
+        }
+    }
+    return NULL;
+}
+static int dev_poll(struct file *f, int events) {
+    struct dev_private *priv = f->inode->private;
+    int result = 0;
+    if (events & 0x001) {
+        if (priv->kind == DEV_TTY || priv->kind == DEV_KBD) {
+            if (console_input_ready()) result |= 0x001;
+        } else result |= 0x001;
+    }
+    if (events & 0x004) result |= 0x004;
+    return result;
+}
+static void dev_release(struct inode *inode) {
+    if (inode->private) kfree(inode->private);
+    kfree(inode);
+}
+static const struct inode_ops devfs_ops = {
+    .read = dev_read,
+    .write = dev_write,
+    .readdir = dev_readdir,
+    .lookup = dev_lookup,
+    .poll = dev_poll,
+    .release = dev_release
+};

@@ -1,0 +1,3 @@
+udhcp eth0
+echo JapOS services started
+true

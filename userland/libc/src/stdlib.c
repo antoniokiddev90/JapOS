@@ -1,0 +1,228 @@
+#include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
+long atol(const char *s) { return strtol(s, NULL, 10); }
+long strtol(const char *s, char **end, int base) {
+    const char *start = s;
+    while (isspace((unsigned char)*s)) s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    if (base == 0) {
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) base = 16;
+        else if (s[0] == '0') base = 8;
+        else base = 10;
+    }
+    if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    unsigned long value = 0;
+    int any = 0;
+    for (;;) {
+        int digit;
+        if (*s >= '0' && *s <= '9') digit = *s - '0';
+        else if (*s >= 'a' && *s <= 'z') digit = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'Z') digit = *s - 'A' + 10;
+        else break;
+        if (digit >= base) break;
+        value = value * (unsigned long)base + (unsigned long)digit;
+        s++;
+        any = 1;
+    }
+    if (end) *end = (char *)(any ? s : start);
+    return neg ? -(long)value : (long)value;
+}
+unsigned long strtoul(const char *s, char **end, int base) {
+    while (isspace((unsigned char)*s)) s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    char *finish = NULL;
+    long value = strtol(s, &finish, base);
+    if (end) *end = finish;
+    return neg ? (unsigned long)-value : (unsigned long)value;
+}
+long long strtoll(const char *s, char **end, int base) {
+    return (long long)strtol(s, end, base);
+}
+unsigned long long strtoull(const char *s, char **end, int base) {
+    return (unsigned long long)strtoul(s, end, base);
+}
+double strtod(const char *s, char **end) {
+    const char *start = s;
+    while (isspace((unsigned char)*s)) s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    double value = 0;
+    int any = 0;
+    while (isdigit((unsigned char)*s)) {
+        value = value * 10 + (*s - '0');
+        s++;
+        any = 1;
+    }
+    if (*s == '.') {
+        s++;
+        double place = 0.1;
+        while (isdigit((unsigned char)*s)) {
+            value += (*s - '0') * place;
+            place /= 10;
+            s++;
+            any = 1;
+        }
+    }
+    if (any && (*s == 'e' || *s == 'E')) {
+        const char *exp_start = s;
+        s++;
+        int exp_neg = 0;
+        if (*s == '-') { exp_neg = 1; s++; }
+        else if (*s == '+') s++;
+        if (isdigit((unsigned char)*s)) {
+            int exponent = 0;
+            while (isdigit((unsigned char)*s)) {
+                exponent = exponent * 10 + (*s - '0');
+                s++;
+            }
+            double factor = 1;
+            for (int i = 0; i < exponent; i++) factor *= 10;
+            value = exp_neg ? value / factor : value * factor;
+        } else {
+            s = exp_start;
+        }
+    }
+    if (end) *end = (char *)(any ? s : start);
+    return neg ? -value : value;
+}
+static int env_count(void) {
+    int count = 0;
+    if (environ) while (environ[count]) count++;
+    return count;
+}
+char *getenv(const char *name) {
+    size_t len = strlen(name);
+    if (!environ) return NULL;
+    for (int i = 0; environ[i]; i++) {
+        if (strncmp(environ[i], name, len) == 0 && environ[i][len] == '=') return environ[i] + len + 1;
+    }
+    return NULL;
+}
+int setenv(const char *name, const char *value, int overwrite) {
+    if (!name || !*name || strchr(name, '=')) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t name_len = strlen(name);
+    int count = env_count();
+    for (int i = 0; i < count; i++) {
+        if (strncmp(environ[i], name, name_len) == 0 && environ[i][name_len] == '=') {
+            if (!overwrite) return 0;
+            char *entry = malloc(name_len + strlen(value) + 2);
+            if (!entry) return -1;
+            strcpy(entry, name);
+            strcat(entry, "=");
+            strcat(entry, value);
+            environ[i] = entry;
+            return 0;
+        }
+    }
+    char **next = malloc(sizeof(char *) * (size_t)(count + 2));
+    if (!next) return -1;
+    for (int i = 0; i < count; i++) next[i] = environ[i];
+    char *entry = malloc(name_len + strlen(value) + 2);
+    strcpy(entry, name);
+    strcat(entry, "=");
+    strcat(entry, value);
+    next[count] = entry;
+    next[count + 1] = NULL;
+    environ = next;
+    return 0;
+}
+int unsetenv(const char *name) {
+    size_t len = strlen(name);
+    int count = env_count();
+    int write_index = 0;
+    for (int i = 0; i < count; i++) {
+        if (strncmp(environ[i], name, len) == 0 && environ[i][len] == '=') continue;
+        environ[write_index++] = environ[i];
+    }
+    if (environ) environ[write_index] = NULL;
+    return 0;
+}
+int putenv(char *string) {
+    char *equals = strchr(string, '=');
+    if (!equals) return unsetenv(string);
+    char name[256];
+    size_t len = (size_t)(equals - string);
+    if (len >= sizeof(name)) return -1;
+    memcpy(name, string, len);
+    name[len] = 0;
+    return setenv(name, equals + 1, 1);
+}
+static void swap_bytes(char *a, char *b, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        char t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+void qsort(void *base, size_t count, size_t size, int (*cmp)(const void *, const void *)) {
+    char *arr = base;
+    if (count < 2) return;
+    size_t i = 0, j = count - 1;
+    char *pivot = arr + (count / 2) * size;
+    while (i <= j) {
+        while (cmp(arr + i * size, pivot) < 0) i++;
+        while (cmp(arr + j * size, pivot) > 0) j--;
+        if (i <= j) {
+            swap_bytes(arr + i * size, arr + j * size, size);
+            if (pivot == arr + i * size) pivot = arr + j * size;
+            else if (pivot == arr + j * size) pivot = arr + i * size;
+            i++;
+            if (j == 0) break;
+            j--;
+        }
+    }
+    if (j > 0) qsort(arr, j + 1, size, cmp);
+    if (i < count) qsort(arr + i * size, count - i, size, cmp);
+}
+void *bsearch(const void *key, const void *base, size_t count, size_t size,
+              int (*cmp)(const void *, const void *)) {
+    const char *arr = base;
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        int result = cmp(key, arr + mid * size);
+        if (result == 0) return (void *)(arr + mid * size);
+        if (result < 0) high = mid;
+        else low = mid + 1;
+    }
+    return NULL;
+}
+int abs(int x) { return x < 0 ? -x : x; }
+long labs(long x) { return x < 0 ? -x : x; }
+static unsigned long rand_state = 123456789;
+int rand(void) {
+    rand_state = rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (int)((rand_state >> 33) & RAND_MAX);
+}
+void srand(unsigned int seed) {
+    rand_state = seed ? seed : 123456789;
+}
+int system(const char *command) {
+    if (!command) return 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *argv[] = { "sh", "-c", (char *)command, NULL };
+        execve("/bin/sh", argv, environ);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return status;
+}

@@ -1,0 +1,5 @@
+/build/
+/iso/boot/japos.elf
+/iso/boot/initrd.tar
+__pycache__/
+*.pyc
