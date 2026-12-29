@@ -162,28 +162,50 @@ class HostServices:
         self.tls_echo_listener.close()
 
 
+def ovmf_args():
+    code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+    vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+    if not os.path.exists(code) or not os.path.exists(vars_src):
+        return []
+    # Use OVMF when BIOS grub (i386-pc) is unavailable or when explicitly requested.
+    force = os.environ.get("JAPOS_UEFI") == "1"
+    has_bios_grub = os.path.isdir("/usr/lib/grub/i386-pc")
+    if not force and has_bios_grub:
+        return []
+    vars_copy = os.path.join(BUILD, "OVMF_VARS.fd")
+    if not os.path.exists(vars_copy):
+        with open(vars_src, "rb") as src, open(vars_copy, "wb") as dst:
+            dst.write(src.read())
+    return [
+        "-drive", "if=pflash,format=raw,readonly=on,file=" + code,
+        "-drive", "if=pflash,format=raw,file=" + vars_copy,
+    ]
+
+
 class Session:
     def __init__(self, label):
         if os.path.exists(MONITOR):
             os.unlink(MONITOR)
         self.label = label
+        cmd = [
+            "qemu-system-x86_64",
+            "-m", "256M",
+            "-cpu", "qemu64,+rdrand,+rdseed",
+        ] + ovmf_args() + [
+            "-cdrom", os.path.join(BUILD, "japos.iso"),
+            "-serial", "stdio",
+            "-display", "none",
+            "-monitor", "unix:" + MONITOR + ",server,nowait",
+            "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
+            "-device", "ahci,id=ahci0",
+            "-device", "ide-hd,drive=disk0,bus=ahci0.0",
+            "-netdev",
+            "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
+            (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
+            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
+        ]
         self.process = subprocess.Popen(
-            [
-                "qemu-system-x86_64",
-                "-m", "256M",
-                "-cpu", "qemu64,+rdrand,+rdseed",
-                "-cdrom", os.path.join(BUILD, "japos.iso"),
-                "-serial", "stdio",
-                "-display", "none",
-                "-monitor", "unix:" + MONITOR + ",server,nowait",
-                "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
-                "-device", "ahci,id=ahci0",
-                "-device", "ide-hd,drive=disk0,bus=ahci0.0",
-                "-netdev",
-                "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
-                (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
-                "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
-            ],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
