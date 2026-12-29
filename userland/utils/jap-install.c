@@ -357,7 +357,8 @@ int main(int argc, char **argv) {
     ensure_directory(path, 0755);
     const char *required[] = {
         "bin/init", "bin/shell", "bin/sh", "bin/jap-install", "bin/switch-root",
-        "bin/udhcp", "bin/ping", "bin/wget", "etc/passwd", "etc/rc"
+        "bin/udhcp", "bin/ping", "bin/wget", "bin/nc", "etc/passwd", "etc/rc",
+        "etc/ssl/certs/ca-certificates.crt"
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         if (verify_file(required[i]) != 0) return 1;

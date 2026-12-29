@@ -8,35 +8,63 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+#include "japos_tls.h"
 
 struct url {
     char host[256];
     char path[1024];
     int port;
+    int secure;
 };
+struct tls_settings {
+    const char *ca_file;
+    const char *cert_file;
+    const char *key_file;
+    int insecure;
+};
+static struct tls_settings tls_settings;
 struct reader {
     int fd;
+    struct japos_tls *tls;
+    int timeout_seconds;
     unsigned char buffer[8192];
     size_t position;
     size_t length;
     int eof;
 };
 static int quiet;
-static int send_all(int fd, const void *data, size_t length) {
+static int send_all(int fd, struct japos_tls *tls, const void *data, size_t length) {
     const unsigned char *p = data;
     size_t done = 0;
     while (done < length) {
-        ssize_t sent = send(fd, p + done, length - done, MSG_NOSIGNAL);
+        ssize_t sent = tls ? japos_tls_write(tls, p + done, length - done)
+                           : send(fd, p + done, length - done, MSG_NOSIGNAL);
+        if (sent < 0 && errno == EAGAIN) continue;
         if (sent <= 0) return -1;
         done += (size_t)sent;
     }
     return 0;
 }
+static void close_transport(int fd, struct japos_tls *tls) {
+    if (tls) japos_tls_close(tls);
+    close(fd);
+}
 static int reader_fill(struct reader *reader) {
     if (reader->position < reader->length) return 1;
     if (reader->eof) return 0;
-    ssize_t count = recv(reader->fd, reader->buffer, sizeof(reader->buffer), 0);
+    ssize_t count;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        count = reader->tls ? japos_tls_read(reader->tls, reader->buffer, sizeof(reader->buffer))
+                            : recv(reader->fd, reader->buffer, sizeof(reader->buffer), 0);
+        if (count >= 0 || errno != EAGAIN) break;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - start.tv_sec >= reader->timeout_seconds) break;
+    }
     if (count < 0) return -1;
     if (count == 0) {
         reader->eof = 1;
@@ -70,10 +98,11 @@ static int reader_line(struct reader *reader, char *line, size_t size) {
 }
 static int parse_url(const char *text, struct url *url) {
     const char *p = text;
+    url->secure = 0;
     if (strncmp(p, "http://", 7) == 0) p += 7;
     else if (strncmp(p, "https://", 8) == 0) {
-        fprintf(stderr, "wget: https is not supported by the basic TCP stack\n");
-        return 0;
+        url->secure = 1;
+        p += 8;
     }
     const char *slash = strchr(p, '/');
     const char *authority_end = slash ? slash : p + strlen(p);
@@ -91,7 +120,7 @@ static int parse_url(const char *text, struct url *url) {
     if (!host_length || host_length >= sizeof(url->host)) return 0;
     memcpy(url->host, p, host_length);
     url->host[host_length] = 0;
-    url->port = colon ? atoi(colon + 1) : 80;
+    url->port = colon ? atoi(colon + 1) : url->secure ? 443 : 80;
     if (url->port < 1 || url->port > 65535) return 0;
     strncpy(url->path, slash ? slash : "/", sizeof(url->path) - 1);
     url->path[sizeof(url->path) - 1] = 0;
@@ -206,9 +235,36 @@ static int download_once(struct url *url, const char *output_path, int timeout_s
         return -1;
     }
     if (!quiet) printf("connected.\n");
+    struct japos_tls tls;
+    struct japos_tls *tls_ptr = NULL;
+    if (url->secure) {
+        struct japos_tls_options options;
+        memset(&options, 0, sizeof(options));
+        options.ca_file = tls_settings.ca_file;
+        options.cert_file = tls_settings.cert_file;
+        options.key_file = tls_settings.key_file;
+        options.server_name = url->host;
+        options.alpn = "http/1.1";
+        options.insecure = tls_settings.insecure;
+        options.timeout_seconds = timeout_seconds;
+        if (japos_tls_client_connect(&tls, fd, &options) != 0) {
+            fprintf(stderr, "wget: %s\n", japos_tls_error(&tls));
+            japos_tls_close(&tls);
+            close(fd);
+            return -1;
+        }
+        tls_ptr = &tls;
+        if (!quiet) {
+            printf("TLS handshake succeeded: %s, cipher %s\n", japos_tls_version(&tls),
+                   japos_tls_cipher(&tls));
+            if (tls_settings.insecure) {
+                fprintf(stderr, "wget: warning: certificate verification disabled\n");
+            }
+        }
+    }
     char request[2048];
     int request_length;
-    if (url->port == 80) {
+    if (url->port == (url->secure ? 443 : 80)) {
         request_length = snprintf(request, sizeof(request),
                                   "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: JapOS wget\r\nAccept: */*\r\nConnection: close\r\n\r\n",
                                   url->path, url->host);
@@ -218,24 +274,26 @@ static int download_once(struct url *url, const char *output_path, int timeout_s
                                   url->path, url->host, url->port);
     }
     if (request_length < 0 || request_length >= (int)sizeof(request) ||
-        send_all(fd, request, (size_t)request_length) != 0) {
+        send_all(fd, tls_ptr, request, (size_t)request_length) != 0) {
         fprintf(stderr, "wget: cannot send HTTP request\n");
-        close(fd);
+        close_transport(fd, tls_ptr);
         return -1;
     }
     struct reader reader;
     memset(&reader, 0, sizeof(reader));
     reader.fd = fd;
+    reader.tls = tls_ptr;
+    reader.timeout_seconds = timeout_seconds;
     char line[8192];
     if (reader_line(&reader, line, sizeof(line)) <= 0) {
         fprintf(stderr, "wget: no HTTP response\n");
-        close(fd);
+        close_transport(fd, tls_ptr);
         return -1;
     }
     int status = 0;
     if (sscanf(line, "HTTP/%*s %d", &status) != 1) {
         fprintf(stderr, "wget: invalid HTTP response: %s\n", line);
-        close(fd);
+        close_transport(fd, tls_ptr);
         return -1;
     }
     if (!quiet) printf("HTTP request sent, awaiting response... %s\n", line);
@@ -256,12 +314,12 @@ static int download_once(struct url *url, const char *output_path, int timeout_s
         }
     }
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-        close(fd);
+        close_transport(fd, tls_ptr);
         return redirect[0] ? 1 : -1;
     }
     if (status < 200 || status >= 300) {
         fprintf(stderr, "wget: HTTP error %d\n", status);
-        close(fd);
+        close_transport(fd, tls_ptr);
         return -1;
     }
     FILE *output = NULL;
@@ -270,13 +328,13 @@ static int download_once(struct url *url, const char *output_path, int timeout_s
         output = fopen(output_path, "wb");
         if (!output) {
             fprintf(stderr, "wget: %s: %s\n", output_path, strerror(errno));
-            close(fd);
+            close_transport(fd, tls_ptr);
             return -1;
         }
     }
     long long total = copy_body(&reader, output, content_length, chunked);
     if (output) fclose(output);
-    close(fd);
+    close_transport(fd, tls_ptr);
     if (total < 0) {
         fprintf(stderr, "wget: download failed\n");
         return -1;
@@ -297,14 +355,21 @@ int main(int argc, char **argv) {
         else if (strncmp(argv[i], "-O", 2) == 0 && argv[i][2]) output_path = argv[i] + 2;
         else if (strcmp(argv[i], "-T") == 0 && i + 1 < argc) timeout_seconds = atoi(argv[++i]);
         else if (strncmp(argv[i], "--timeout=", 10) == 0) timeout_seconds = atoi(argv[i] + 10);
+        else if (strcmp(argv[i], "--no-check-certificate") == 0) tls_settings.insecure = 1;
+        else if (strcmp(argv[i], "--ca-certificate") == 0 && i + 1 < argc) tls_settings.ca_file = argv[++i];
+        else if (strncmp(argv[i], "--ca-certificate=", 17) == 0) tls_settings.ca_file = argv[i] + 17;
+        else if (strcmp(argv[i], "--certificate") == 0 && i + 1 < argc) tls_settings.cert_file = argv[++i];
+        else if (strncmp(argv[i], "--certificate=", 14) == 0) tls_settings.cert_file = argv[i] + 14;
+        else if (strcmp(argv[i], "--private-key") == 0 && i + 1 < argc) tls_settings.key_file = argv[++i];
+        else if (strncmp(argv[i], "--private-key=", 14) == 0) tls_settings.key_file = argv[i] + 14;
         else if (argv[i][0] != '-') url_text = argv[i];
         else {
-            fprintf(stderr, "usage: wget [-q] [-O file] [-T seconds] http://host[:port]/path\n");
+            fprintf(stderr, "usage: wget [-q] [-O file] [-T seconds] [--ca-certificate=file] [--no-check-certificate] http[s]://host[:port]/path\n");
             return 1;
         }
     }
     if (!url_text || timeout_seconds < 1) {
-        fprintf(stderr, "usage: wget [-q] [-O file] [-T seconds] http://host[:port]/path\n");
+        fprintf(stderr, "usage: wget [-q] [-O file] [-T seconds] [--ca-certificate=file] [--no-check-certificate] http[s]://host[:port]/path\n");
         return 1;
     }
     struct url url;
