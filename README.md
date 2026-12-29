@@ -39,6 +39,8 @@ editor, networking stack and 40 standalone command-line utilities.
 - Shell with pipes, redirections, background jobs, sequencing, conditional
   execution, variables, quoting, builtins and script execution
 - Full-screen ANSI text editor with Ctrl+S to save and Ctrl+Q to quit
+- Full-screen graphical control center (`japos-ui`) on the framebuffer with
+  menu, live system/process/network/mount views and launcher (`ui` builtin)
 - Network utilities: udhcp, ping, wget, ifconfig, nc and dnsd
 - jap-install copies the live TAR/initrd system to an ext2 disk mounted on
   /mnt, writes an install marker and edits /etc/rc for switch-root
@@ -150,6 +152,22 @@ Two accounts are defined in /etc/passwd:
 After login the JapOS shell starts with the prompt `japos>`. Type `help`
 for the list of builtins and programs. The editor is started with
 `edit <file>`.
+
+## Graphical interface (japos-ui)
+
+Type `ui` (or `japos-ui`) in the shell to open a full-screen control center
+rendered directly on the linear framebuffer console, using only the ANSI
+sequences already implemented by the kernel (no kernel changes required).
+
+- **Menu**: Shell, Text Editor, System Overview, Processes, Network and
+  Filesystems
+- **Navigation**: `Up`/`Down` (or `j`/`k`), digits `1`-`6`, `Enter` to open,
+  `R` to refresh, `Q` to exit
+- **Live data**: `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`,
+  `/proc/stat`, `/proc/net/*` and `/proc/mounts`
+
+The interface restores the terminal mode on exit and before launching child
+programs such as `shell` and `edit`.
 
 ## Tests
 
