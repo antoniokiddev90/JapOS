@@ -35,7 +35,10 @@ void keyboard_irq(void) {
     uint8_t code = scancode & 0x7f;
     if (extended) {
         extended = 0;
-        if (released) return;
+        if (released) {
+            if (code == 0x1d) ctrl_down = 0;
+            return;
+        }
         switch (code) {
         case 0x48: send_escape("\033[A"); return;
         case 0x50: send_escape("\033[B"); return;

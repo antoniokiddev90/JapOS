@@ -93,7 +93,9 @@ static void draw_screen(void) {
             printf("\033[90m~\033[0m");
         }
     }
-    printf("\033[%d;1H\033[7m", rows);
+    /* The kernel console does not implement SGR 7 (reverse video);
+     * use supported bright-white-on-blue colors for the status bar. */
+    printf("\033[%d;1H\033[97;44m", rows);
     char status[512];
     snprintf(status, sizeof(status), " JapOS edit  %s%s  line %d/%d col %d  Ctrl+S save  Ctrl+Q quit  %s",
              filename, modified ? " *" : "", cursor_row + 1, line_count, cursor_col + 1, status_message);

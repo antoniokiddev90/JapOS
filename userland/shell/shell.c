@@ -309,7 +309,7 @@ static int apply_redirects(struct command *command) {
 static int is_builtin(const char *name) {
     const char *builtins[] = { "cd", "pwd", "export", "unset", "exit", "echo", "help",
                                "jobs", "fg", "wait", "env", "setenv", "true", "false",
-                               "test", "[", "source", ".", "kill", NULL };
+                               "test", "[", "source", ".", "kill", "ui", NULL };
     for (int i = 0; builtins[i]; i++) {
         if (strcmp(name, builtins[i]) == 0) return 1;
     }
@@ -408,12 +408,30 @@ static int run_builtin(struct command *command) {
         return 0;
     }
     if (strcmp(name, "help") == 0) {
-        printf("JapOS shell builtins: cd pwd export unset exit echo help jobs fg wait env test source\n");
+        printf("JapOS shell builtins: cd pwd export unset exit echo help jobs fg wait env test source ui\n");
         printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
         printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
-        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root\n");
+        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root japos-ui\n");
         printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
         return 0;
+    }
+    if (strcmp(name, "ui") == 0) {
+        extern char **environ;
+        char *args[2];
+        args[0] = "/bin/japos-ui";
+        args[1] = NULL;
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "ui: fork failed: %s\n", strerror(errno));
+            return 1;
+        }
+        if (pid == 0) {
+            execve("/bin/japos-ui", args, environ);
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return decode_status(status);
     }
     if (strcmp(name, "jobs") == 0) {
         reap_jobs(0);
@@ -597,6 +615,7 @@ static int execute_pipeline(const char *text, int background) {
             if (job_count < 32) {
                 jobs[job_count].pid = pid;
                 strncpy(jobs[job_count].command, text, sizeof(jobs[job_count].command) - 1);
+                jobs[job_count].command[sizeof(jobs[job_count].command) - 1] = 0;
                 jobs[job_count].done = 0;
                 job_count++;
             }

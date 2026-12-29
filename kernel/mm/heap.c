@@ -73,6 +73,7 @@ void *kmalloc(size_t size) {
         memset(ptr, 0, class_sizes[cls]);
         return ptr;
     }
+    if (size > (size_t)-1 - 2 * PAGE_SIZE) return NULL;
     size_t pages = (size + PAGE_SIZE + PAGE_SIZE - 1) / PAGE_SIZE;
     uint64_t base = pmm_alloc_contiguous(pages);
     if (!base) return NULL;
