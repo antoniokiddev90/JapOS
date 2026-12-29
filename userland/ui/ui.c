@@ -45,9 +45,9 @@ extern const uint8_t ui_font8x16[256][16];
 
 #define COL_WHITE 0xffffffu
 #define COL_BLACK 0x000000u
-#define COL_ACCENT 0x2f6fedU
-#define COL_ACCENT_DARK 0x1d4fa3u
-#define COL_PANEL 0x1c2433u
+#define COL_ACCENT 0x4f8cffU
+#define COL_ACCENT_DARK 0x2b5fc7U
+#define COL_PANEL 0x182235u
 #define COL_TEXT_DIM 0xb8c2d4u
 
 struct rect {
