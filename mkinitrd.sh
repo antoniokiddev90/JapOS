@@ -6,7 +6,7 @@ if [ ! -f share/icons/start.png ] && [ ! -f share/icons/start.jpg ]; then
     python3 tools/make_placeholders.py || echo "mkinitrd: warning: could not generate placeholders, desktop will use fallback artwork"
 fi
 rm -rf "$stage"
-mkdir -p "$stage/bin/include" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/tmp" "$stage/mnt" "$stage/root" "$stage/home/user/Desktop" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share/icons" "$stage/usr/share/wallpapers" "$stage/usr/share/applications" "$stage/usr/apps" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging"
+mkdir -p "$stage/bin/include" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/tmp" "$stage/mnt" "$stage/root" "$stage/home/user/Desktop" "$stage/home/user/Downloads" "$stage/home/user/Documents" "$stage/home/user/Pictures" "$stage/home/user/Videos" "$stage/home/user/Music" "$stage/home/user/Public" "$stage/home/user/Templates" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share/icons" "$stage/usr/share/wallpapers" "$stage/usr/share/applications" "$stage/usr/apps" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging"
 cp build/bin/* "$stage/bin/"
 if [ -d build/apps ]; then cp build/apps/* "$stage/usr/apps/"; fi
 cp build/bin/shell "$stage/bin/sh"
@@ -20,6 +20,9 @@ if [ -d share/icons ]; then cp -R share/icons/. "$stage/usr/share/icons/"; fi
 if [ -d share/wallpapers ]; then cp -R share/wallpapers/. "$stage/usr/share/wallpapers/"; fi
 if [ -d share/applications ]; then cp -R share/applications/. "$stage/usr/share/applications/"; fi
 if [ -f etc/ui.conf ]; then cp etc/ui.conf "$stage/etc/"; fi
+for asset in etc/lock.jpg etc/japos-logo.png etc/japos-logo-64.png; do
+    if [ -f "$asset" ]; then cp "$asset" "$stage/etc/"; fi
+done
 cp etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf "$stage/etc/"
 cp etc/ssl/certs/ca-certificates.crt "$stage/etc/ssl/certs/"
 find "$stage/bin" -maxdepth 1 -type f -exec chmod 755 {} +
@@ -32,6 +35,7 @@ find "$stage/usr/include" -type f -exec chmod 644 {} +
 chmod 1777 "$stage/tmp"
 find "$stage/usr/share" -type d -exec chmod 755 {} +
 find "$stage/usr/share" -type f -exec chmod 644 {} +
+chmod 755 "$stage/home/user/Desktop" "$stage/home/user/Downloads" "$stage/home/user/Documents" "$stage/home/user/Pictures" "$stage/home/user/Videos" "$stage/home/user/Music" "$stage/home/user/Public" "$stage/home/user/Templates"
 chmod 755 "$stage" "$stage/bin" "$stage/bin/include" "$stage/etc" "$stage/etc/ssl" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/mnt" "$stage/root" "$stage/home" "$stage/home/user" "$stage/home/user/Desktop" "$stage/usr" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share" "$stage/usr/apps" "$stage/usr/bin" "$stage/var" "$stage/var/lib" "$stage/var/lib/pkg" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging"
 python3 - "$stage" <<'PYEOF'
 import os
@@ -50,7 +54,10 @@ with tarfile.open("build/initrd.tar", "w", format=tarfile.USTAR_FORMAT) as archi
             info.uname = ""
             info.gname = ""
             info.mtime = 0
-            if arcname in ("home/user", "home/user/Desktop"):
+            if arcname in ("home/user", "home/user/Desktop", "home/user/Downloads",
+                                   "home/user/Documents", "home/user/Pictures",
+                                   "home/user/Videos", "home/user/Music",
+                                   "home/user/Public", "home/user/Templates"):
                 info.uid = 1000
                 info.gid = 1000
             if arcname == "bin/passwd":
