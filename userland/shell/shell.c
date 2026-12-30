@@ -309,7 +309,7 @@ static int apply_redirects(struct command *command) {
 static int is_builtin(const char *name) {
     const char *builtins[] = { "cd", "pwd", "export", "unset", "exit", "echo", "help",
                                "jobs", "fg", "wait", "env", "setenv", "true", "false",
-                               "test", "[", "source", ".", "kill", "ui", NULL };
+                               "test", "[", "source", ".", "kill", "ui", "language", "/help", NULL };
     for (int i = 0; builtins[i]; i++) {
         if (strcmp(name, builtins[i]) == 0) return 1;
     }
@@ -407,15 +407,171 @@ static int run_builtin(struct command *command) {
         fflush(stdout);
         return 0;
     }
-    if (strcmp(name, "help") == 0) {
-        printf("JapOS shell builtins: cd pwd export unset exit echo help jobs fg wait env test source ui\n");
-        printf("  ui starts the graphical desktop (/bin/ui); japos-ui is the legacy text UI\n");
-        printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
-        printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
-        printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo adduser\n");
-        printf("  cc chibicc as ld pkg passwd\n");
-        printf("  pkg update|list|search|info|install|remove|upgrade manages .tar packages\n");
-        printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
+    if (strcmp(name, "language") == 0) {
+        const char *lang = command->argv[1];
+        if (!lang) {
+            const char *cur = getenv("LANG");
+            printf("Current language: %s\n", (cur && cur[0]) ? cur : "en");
+            printf("Usage: language en|pt\n");
+            return 0;
+        }
+        if (strcmp(lang, "en") == 0 || strcmp(lang, "english") == 0) {
+            setenv("LANG", "en", 1);
+            FILE *f = fopen("/etc/language.conf", "w");
+            if (f) { fputs("en\n", f); fclose(f); }
+            printf("Language set to English.\n");
+            return 0;
+        }
+        if (strcmp(lang, "pt") == 0 || strcmp(lang, "pt-br") == 0 || strcmp(lang, "portugues") == 0) {
+            setenv("LANG", "pt", 1);
+            FILE *f = fopen("/etc/language.conf", "w");
+            if (f) { fputs("pt\n", f); fclose(f); }
+            printf("Idioma alterado para Portugues.\n");
+            return 0;
+        }
+        fprintf(stderr, "language: use en or pt\n");
+        return 1;
+    }
+    if (strcmp(name, "help") == 0 || strcmp(name, "/help") == 0) {
+        const char *lang = getenv("LANG");
+        int pt = lang && (strcmp(lang, "pt") == 0 || strcmp(lang, "pt-br") == 0);
+        if (pt) {
+            printf("JapOS shell - comandos\n\n");
+            printf("Builtins:\n");
+            printf("  cd [dir]        muda de diretorio\n");
+            printf("  pwd             mostra diretorio atual\n");
+            printf("  echo [texto]    imprime texto\n");
+            printf("  export NOME=V   define variavel de ambiente\n");
+            printf("  unset NOME      remove variavel de ambiente\n");
+            printf("  env             mostra variaveis de ambiente\n");
+            printf("  jobs            lista jobs em segundo plano\n");
+            printf("  fg [n]          traz job para primeiro plano\n");
+            printf("  wait            espera jobs em segundo plano\n");
+            printf("  test / [ ]      teste de condicao\n");
+            printf("  source ARQ      executa script no shell atual\n");
+            printf("  help            mostra esta ajuda\n");
+            printf("  language en|pt  muda idioma\n");
+            printf("  exit            sai do shell\n\n");
+            printf("Arquivos e texto:\n");
+            printf("  ls [caminho]    lista arquivos\n");
+            printf("  cat ARQ         mostra conteudo do arquivo\n");
+            printf("  cp ORIG DST     copia arquivo\n");
+            printf("  mv ORIG DST     move/renomeia arquivo\n");
+            printf("  rm ARQ          remove arquivo\n");
+            printf("  mkdir DIR       cria diretorio\n");
+            printf("  rmdir DIR       remove diretorio vazio\n");
+            printf("  touch ARQ       cria/atualiza arquivo\n");
+            printf("  ln ORIG DST     cria link\n");
+            printf("  head/tail ARQ   mostra inicio/fim do arquivo\n");
+            printf("  wc ARQ          conta linhas/palavras/bytes\n");
+            printf("  grep PAD ARQ    busca texto no arquivo\n");
+            printf("  find CAMINHO    encontra arquivos\n");
+            printf("  chmod MODO ARQ  muda permissoes\n");
+            printf("  chown USER ARQ  muda dono\n\n");
+            printf("Sistema:\n");
+            printf("  ps              lista processos\n");
+            printf("  kill PID        envia sinal ao processo\n");
+            printf("  sleep N         espera N segundos\n");
+            printf("  uname [-a]      informacoes do sistema\n");
+            printf("  whoami          usuario atual\n");
+            printf("  id              IDs de usuario/grupo\n");
+            printf("  df              uso de disco\n");
+            printf("  free            uso de memoria\n");
+            printf("  date            mostra data/hora\n");
+            printf("  clear           limpa a tela\n");
+            printf("  mount/umount    monta/desmonta filesystem\n\n");
+            printf("Rede:\n");
+            printf("  ifconfig        mostra/configura rede\n");
+            printf("  udhcp           cliente DHCP\n");
+            printf("  ping HOST       ping ICMP\n");
+            printf("  wget URL        baixa HTTP/HTTPS\n");
+            printf("  nc HOST PORTA   netcat TCP/UDP/TLS\n");
+            printf("  netstat         mostra TCP/UDP/rotas/ARP\n");
+            printf("  arp             mostra tabela ARP\n");
+            printf("  route           mostra rotas\n");
+            printf("  wifi            status/diagnostico Wi-Fi\n");
+            printf("  dnsd            servidor DNS simples\n\n");
+            printf("Apps e ferramentas:\n");
+            printf("  edit ARQ        editor de texto (Ctrl+S salva, Ctrl+Q sai)\n");
+            printf("  ui              area de trabalho grafica (Win abre menu)\n");
+            printf("  japos-ui        central de controle texto (legado)\n");
+            printf("  term/files/notes/image_viewer/tasks   apps graficos\n");
+            printf("  snake/pong/tetris/guidemo             jogos e demo GUI\n");
+            printf("  adduser         cria conta de usuario (sem root)\n");
+            printf("  passwd          altera senha do usuario\n");
+            printf("  pkg             gerenciador de pacotes (update/list/install)\n");
+            printf("  jap-install     instala o JapOS no disco\n");
+            printf("  switch-root     troca para o root instalado\n");
+            printf("  cc/chibicc/as/ld   compilador C, assembler e linker\n\n");
+            printf("Regra: toda ferramenta deve oferecer /help.\n");
+            printf("Sintaxe: cmd | cmd   > arq   >> arq   < arq   cmd &   ;   &&   ||\n");
+        } else {
+            printf("JapOS shell - commands\n\n");
+            printf("Builtins:\n");
+            printf("  cd [dir]        change directory\n");
+            printf("  pwd             print current directory\n");
+            printf("  echo [text]     print text\n");
+            printf("  export NAME=V   set environment variable\n");
+            printf("  unset NAME      remove environment variable\n");
+            printf("  env             show environment variables\n");
+            printf("  jobs            list background jobs\n");
+            printf("  fg [n]          bring job to foreground\n");
+            printf("  wait            wait for background jobs\n");
+            printf("  test / [ ]      condition test\n");
+            printf("  source FILE     run script in current shell\n");
+            printf("  help            show this help\n");
+            printf("  language en|pt  change language\n");
+            printf("  exit            exit shell\n\n");
+            printf("Files & text:\n");
+            printf("  ls [path]       list files\n");
+            printf("  cat FILE        show file contents\n");
+            printf("  cp SRC DST      copy file\n");
+            printf("  mv SRC DST      move/rename file\n");
+            printf("  rm FILE         remove file\n");
+            printf("  mkdir DIR       create directory\n");
+            printf("  rmdir DIR       remove empty directory\n");
+            printf("  touch FILE      create/update file\n");
+            printf("  ln SRC DST      create link\n");
+            printf("  head/tail FILE  show start/end of file\n");
+            printf("  wc FILE         count lines/words/bytes\n");
+            printf("  grep PAT FILE   search text in file\n");
+            printf("  find PATH       find files\n");
+            printf("  chmod MODE FILE change permissions\n");
+            printf("  chown USER FILE change owner\n\n");
+            printf("System:\n");
+            printf("  ps              list processes\n");
+            printf("  kill PID        send signal to process\n");
+            printf("  sleep N         wait N seconds\n");
+            printf("  uname [-a]      system information\n");
+            printf("  whoami          current user name\n");
+            printf("  id              user/group IDs\n");
+            printf("  df              disk usage\n");
+            printf("  free            memory usage\n");
+            printf("  date            show date/time\n");
+            printf("  clear           clear screen\n");
+            printf("  mount/umount    mount/unmount filesystem\n\n");
+            printf("Network:\n");
+            printf("  ifconfig        show/configure network\n");
+            printf("  udhcp           DHCP client\n");
+            printf("  ping HOST       ICMP ping\n");
+            printf("  wget URL        download HTTP/HTTPS\n");
+            printf("  nc HOST PORT    TCP/UDP/TLS netcat\n");
+            printf("  dnsd            simple DNS server\n\n");
+            printf("Apps & tools:\n");
+            printf("  edit FILE       text editor (Ctrl+S save, Ctrl+Q quit)\n");
+            printf("  ui              graphical desktop (Win opens menu)\n");
+            printf("  japos-ui        legacy text control center\n");
+            printf("  term/files/notes/image_viewer/tasks   GUI apps\n");
+            printf("  snake/pong/tetris/guidemo             GUI games/demo\n");
+            printf("  adduser         create user account (no root needed)\n");
+            printf("  passwd          change user password\n");
+            printf("  pkg             package manager (update/list/install)\n");
+            printf("  jap-install     install JapOS to disk\n");
+            printf("  switch-root     switch to installed root\n");
+            printf("  cc/chibicc/as/ld   C compiler, assembler, linker\n\n");
+            printf("Rule: every tool must provide /help.\n");
+            printf("Syntax: cmd | cmd   > file   >> file   < file   cmd &   ;   &&   ||\n");
+        }
         return 0;
     }
     if (strcmp(name, "ui") == 0) {
@@ -552,7 +708,7 @@ static void exec_command(struct command *command) {
         _exit(errno == ENOENT ? 127 : 126);
     }
     const char *path_env = getenv("PATH");
-    if (!path_env) path_env = "/bin:/usr/bin";
+    if (!path_env) path_env = "/bin";
     char path_copy[512];
     strncpy(path_copy, path_env, sizeof(path_copy) - 1);
     path_copy[sizeof(path_copy) - 1] = 0;
@@ -718,7 +874,7 @@ static int execute_line(const char *line) {
 int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
-    if (!getenv("PATH")) setenv("PATH", "/bin:/usr/bin", 1);
+    if (!getenv("PATH")) setenv("PATH", "/bin", 1);
     positional[positional_count++] = xstrdup(argc > 0 ? argv[0] : "sh");
     if (argc > 2 && strcmp(argv[1], "-c") == 0) {
         return execute_line(argv[2]);
