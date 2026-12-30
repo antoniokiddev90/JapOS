@@ -22,3 +22,11 @@ ssize_t ipc_recv(int fd, void *buf, size_t len, int flags) {
 ssize_t ipc_recv_from(int fd, void *buf, size_t len, int flags, pid_t *sender_pid) {
     return __syscall(505, fd, (long)buf, (long)len, flags, (long)sender_pid, 0);
 }
+ssize_t ipc_send_fd(int fd, const void *buf, size_t len, int flags, int pass_fd) {
+    return __syscall(506, fd, (long)buf, (long)len, flags, pass_fd, 0);
+}
+ssize_t ipc_recv_fd(int fd, void *buf, size_t len, int flags, int *out_fd,
+                    pid_t *sender_pid) {
+    return __syscall(507, fd, (long)buf, (long)len, flags, (long)out_fd,
+                     (long)sender_pid);
+}

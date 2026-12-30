@@ -35,4 +35,14 @@ char *ctime(const time_t *timer);
 char *ctime_r(const time_t *timer, char *buf);
 char *asctime(const struct tm *tm);
 char *asctime_r(const struct tm *tm, char *buf);
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID 3
+#define TIMER_ABSTIME 1
+int clock_getres(int clock_id, struct timespec *res);
+int clock_settime(int clock_id, const struct timespec *ts);
+extern char *tzname[2];
+extern long timezone;
+extern int daylight;
+void tzset(void);
+char *strptime(const char *s, const char *fmt, struct tm *tm);
 #endif

@@ -715,19 +715,28 @@ struct scan_input {
     const char *text;
     size_t pos;
     int pushed;
+    long consumed;
 };
 static int scan_getc(struct scan_input *in) {
+    int c;
     if (in->pushed >= 0) {
-        int c = in->pushed;
+        c = in->pushed;
         in->pushed = -1;
-        return c;
+    } else if (in->stream) {
+        c = fgetc(in->stream);
+    } else if (!in->text[in->pos]) {
+        return EOF;
+    } else {
+        c = (unsigned char)in->text[in->pos++];
     }
-    if (in->stream) return fgetc(in->stream);
-    if (!in->text[in->pos]) return EOF;
-    return (unsigned char)in->text[in->pos++];
+    if (c != EOF) in->consumed++;
+    return c;
 }
 static void scan_ungetc(struct scan_input *in, int c) {
-    if (c != EOF) in->pushed = c;
+    if (c != EOF) {
+        in->pushed = c;
+        in->consumed--;
+    }
 }
 static int scan_core(struct scan_input *in, const char *fmt, va_list ap) {
     int assigned = 0;
@@ -777,6 +786,14 @@ static int scan_core(struct scan_input *in, const char *fmt, va_list ap) {
             if (*fmt == 'h') fmt++;
         }
         char spec = *fmt ? *fmt++ : 0;
+        if (spec == 'n') {
+            if (!suppress) {
+                if (length == 2) *va_arg(ap, long long *) = in->consumed;
+                else if (length == 1) *va_arg(ap, long *) = in->consumed;
+                else *va_arg(ap, int *) = (int)in->consumed;
+            }
+            continue;
+        }
         if (spec == 'c') {
             int count = width > 0 ? width : 1;
             char *target = suppress ? NULL : va_arg(ap, char *);
@@ -863,7 +880,7 @@ static int scan_core(struct scan_input *in, const char *fmt, va_list ap) {
     return assigned;
 }
 int fscanf(FILE *stream, const char *fmt, ...) {
-    struct scan_input in = { stream, NULL, 0, -1 };
+    struct scan_input in = { stream, NULL, 0, -1, 0 };
     va_list ap;
     va_start(ap, fmt);
     int result = scan_core(&in, fmt, ap);
@@ -871,15 +888,27 @@ int fscanf(FILE *stream, const char *fmt, ...) {
     return result;
 }
 int scanf(const char *fmt, ...) {
-    struct scan_input in = { stdin, NULL, 0, -1 };
+    struct scan_input in = { stdin, NULL, 0, -1, 0 };
     va_list ap;
     va_start(ap, fmt);
     int result = scan_core(&in, fmt, ap);
     va_end(ap);
     return result;
 }
+int vfscanf(FILE *stream, const char *fmt, va_list ap) {
+    struct scan_input in = { stream, NULL, 0, -1, 0 };
+    return scan_core(&in, fmt, ap);
+}
+int vscanf(const char *fmt, va_list ap) {
+    struct scan_input in = { stdin, NULL, 0, -1, 0 };
+    return scan_core(&in, fmt, ap);
+}
+int vsscanf(const char *str, const char *fmt, va_list ap) {
+    struct scan_input in = { NULL, str, 0, -1, 0 };
+    return scan_core(&in, fmt, ap);
+}
 int sscanf(const char *str, const char *fmt, ...) {
-    struct scan_input in = { NULL, str, 0, -1 };
+    struct scan_input in = { NULL, str, 0, -1, 0 };
     va_list ap;
     va_start(ap, fmt);
     int result = scan_core(&in, fmt, ap);

@@ -200,6 +200,7 @@ char *strerror(int errnum) {
     case EISDIR: return "Is a directory";
     case EINVAL: return "Invalid argument";
     case EMFILE: return "Too many open files";
+    case EFBIG: return "File too large";
     case ENOSPC: return "No space left on device";
     case ESPIPE: return "Illegal seek";
     case EROFS: return "Read-only file system";

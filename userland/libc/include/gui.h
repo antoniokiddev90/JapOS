@@ -37,6 +37,21 @@ typedef uint32_t gui_color_t;
 #define GUI_EV_CLOSE 107
 #define GUI_EV_FOCUS 108
 #define GUI_EV_DISCONNECTED 109
+#define GUI_EV_DROP 113
+#define GUI_EV_DRAG_DONE 114
+
+#define GUI_NOTIFY_LOW 0
+#define GUI_NOTIFY_NORMAL 1
+#define GUI_NOTIFY_CRITICAL 2
+#define GUI_NOTIFY_TIMEOUT_MS 5000
+
+#define GUI_CLIPBOARD_TEXT 1
+#define GUI_CLIPBOARD_FILES 2
+#define GUI_CLIPBOARD_MAX_BYTES (1024 * 1024)
+
+#define GUI_DRAG_COPY 1
+#define GUI_DRAG_MOVE 2
+#define GUI_DRAG_MAX_BYTES (1024 * 1024)
 
 #define GUI_MOUSE_MOVE 0
 #define GUI_MOUSE_DOWN 1
@@ -69,6 +84,10 @@ struct gui_event {
     int kind;
     int key;
     int widget;
+    int drop_format;
+    int drop_size;
+    int drop_action;
+    char *drop_data;
     char text[128];
 };
 
@@ -102,6 +121,8 @@ int gui_draw_image_rgba(gui_t *gui, int window, int x, int y, int width,
 int gui_draw_image_file(gui_t *gui, int window, const char *path, int x, int y,
                         int width, int height);
 int gui_present(gui_t *gui, int window);
+uint32_t *gui_window_pixels(gui_t *gui, int window, int *stride_pixels);
+int gui_present_rect(gui_t *gui, int window, int x, int y, int width, int height);
 int gui_flush(gui_t *gui);
 int gui_begin_batch(gui_t *gui);
 int gui_end_batch(gui_t *gui);
@@ -117,6 +138,15 @@ int gui_widget_remove(gui_t *gui, int window, int id);
 
 int gui_poll_event(gui_t *gui, struct gui_event *event, int timeout_ms);
 int gui_wait_event(gui_t *gui, struct gui_event *event);
+
+int gui_notify(gui_t *gui, const char *title, const char *body, int urgency);
+int gui_clipboard_set_text(gui_t *gui, const char *text);
+int gui_clipboard_set_files(gui_t *gui, const char *paths);
+char *gui_clipboard_get_text(gui_t *gui);
+char *gui_clipboard_get_files(gui_t *gui);
+int gui_drag_start_text(gui_t *gui, int window, const char *text, int action);
+int gui_drag_start_files(gui_t *gui, int window, const char *paths,
+                         int action);
 
 struct gui_gl_stats {
     uint64_t frames;

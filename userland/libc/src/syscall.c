@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/jdbg.h>
 #include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -212,11 +213,14 @@ pid_t wait(int *status) { return waitpid(-1, status, 0); }
 int kill(pid_t pid, int sig) { return (int)SYS2(62, pid, sig); }
 int raise(int sig) { return kill(getpid(), sig); }
 int uname(struct utsname *buf) { return (int)SYS1(63, buf); }
+int __jap_fcntl_lock(int fd, int cmd, void *lock);
 int fcntl(int fd, int cmd, ...) {
     va_list ap;
     va_start(ap, cmd);
     long arg = va_arg(ap, long);
     va_end(ap);
+    if (cmd == 5 || cmd == 6 || cmd == 7)
+        return __jap_fcntl_lock(fd, cmd, (void *)arg);
     return (int)SYS3(72, fd, cmd, arg);
 }
 int truncate(const char *path, off_t length) { return (int)SYS2(76, path, length); }
@@ -275,7 +279,29 @@ int isatty(int fd) {
     if (fstat(fd, &st) != 0) return 0;
     return S_ISCHR(st.st_mode);
 }
-int tcgetattr(int fd, struct termios *termios) { return ioctl(fd, TCGETS, termios); }
+int tcgetattr(int fd, struct termios *termios) {
+    if (ioctl(fd, TCGETS, termios) != 0) return -1;
+    if (termios->c_cflag == 0) termios->c_cflag = B38400 | CS8 | CREAD | CLOCAL;
+    if (termios->c_iflag == 0) termios->c_iflag = ICRNL | IXON;
+    if (termios->c_oflag == 0) termios->c_oflag = OPOST | ONLCR;
+    if (termios->c_cc[VINTR] == 0) {
+        termios->c_cc[VINTR] = 3;
+        termios->c_cc[VQUIT] = 28;
+        termios->c_cc[VERASE] = 127;
+        termios->c_cc[VKILL] = 21;
+        termios->c_cc[VEOF] = 4;
+        termios->c_cc[VMIN] = 1;
+        termios->c_cc[VTIME] = 0;
+        termios->c_cc[VSTART] = 17;
+        termios->c_cc[VSTOP] = 19;
+        termios->c_cc[VSUSP] = 26;
+        termios->c_cc[VREPRINT] = 18;
+        termios->c_cc[VDISCARD] = 15;
+        termios->c_cc[VWERASE] = 23;
+        termios->c_cc[VLNEXT] = 22;
+    }
+    return 0;
+}
 int tcsetattr(int fd, int action, const struct termios *termios) {
     (void)action;
     return ioctl(fd, TCSETS, termios);
@@ -285,4 +311,7 @@ int pause(void) {
         struct timespec request = { 3600, 0 };
         if (nanosleep(&request, NULL) != 0) return -1;
     }
+}
+long jdbg(int request, pid_t pid, unsigned long addr, void *buf, size_t len) {
+    return SYS5(540, request, pid, addr, buf, len);
 }

@@ -8,46 +8,22 @@
 #include <unistd.h>
 #include "usb_ipc.h"
 
-static int ipc_fd;
-static const char *service_name;
+static struct usb_client clients[3];
+static const char *const service_names[3] = {"usb-uhci", "usb-ehci",
+                                             "usb-xhci"};
+static int bound = -1;
 static struct usb_hid_info hid;
-static struct usb_ipc_request request;
-static struct usb_ipc_response response;
-static uint32_t next_id;
 static uint8_t previous_keys[6];
 static int caps_lock;
 static int num_lock;
 static uint64_t keys_injected;
+static uint64_t reconnect_after_ms[3];
 
 static int ipc_call(uint32_t op, const uint8_t setup[8], uint8_t *data,
                     uint32_t length, uint32_t timeout_ms) {
-    memset(&request, 0, sizeof(request));
-    request.op = op;
-    request.id = ++next_id;
-    request.length = length;
-    request.timeout_ms = timeout_ms;
-    if (setup) memcpy(request.setup, setup, 8);
-    if (data && length && op != USB_IPC_OP_INTERRUPT_IN)
-        memcpy(request.data, data, length);
-    size_t send_length = sizeof(request) - USB_IPC_DATA_MAX +
-                         (op == USB_IPC_OP_INTERRUPT_IN ? 0 : length);
-    if (ipc_send(ipc_fd, &request, send_length, 0) < 0) return -EIO;
-    struct pollfd pfd;
-    pfd.fd = ipc_fd;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int ready = poll(&pfd, 1, (int)timeout_ms + 2000);
-    if (ready <= 0) return -ETIMEDOUT;
-    ssize_t received = ipc_recv(ipc_fd, &response, sizeof(response), 0);
-    if (received <= 0) return -EIO;
-    if (response.op != op || response.id != request.id) return -EIO;
-    if (response.status != 0) return response.status;
-    if (data && response.length) {
-        uint32_t copy = response.length;
-        if (copy > length) copy = length;
-        memcpy(data, response.data, copy);
-    }
-    return (int)response.length;
+    if (bound < 0) return -ENODEV;
+    return usb_client_call(&clients[bound], op, setup, data, length,
+                           timeout_ms, 0);
 }
 static int hid_control(const uint8_t setup[8], uint8_t *data, uint32_t length) {
     return ipc_call(USB_IPC_OP_CONTROL_HID, setup, data, length, 2000);
@@ -189,90 +165,153 @@ static void process_report(const uint8_t report[8]) {
     }
     memcpy(previous_keys, report + 2, 6);
 }
-int jmod_driver_main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
-    ipc_fd = -1;
-    const char *services[] = {"usb-uhci", "usb-ehci", "usb-xhci"};
-    for (int i = 0; i < 3; i++) {
-        int fd = ipc_connect(services[i], 0);
-        if (fd < 0) continue;
-        ipc_fd = fd;
-        service_name = services[i];
-        next_id = 0;
-        int result = ipc_call(USB_IPC_OP_QUERY_HID, NULL, NULL, 0, 3000);
-        if (result >= 0 && response.device.present) {
-            memcpy(&hid, &response.device, sizeof(hid));
-            break;
-        }
-        close(fd);
-        ipc_fd = -1;
-        service_name = NULL;
-    }
-    if (ipc_fd < 0) {
-        jmod_log("no USB HID boot keyboard on any USB host controller");
-        fprintf(stderr,
-                "usb-hid-keyboard: no USB HID boot keyboard on any USB host controller\n");
-        return 1;
-    }
+static void unbind_keyboard(const char *reason) {
+    if (bound < 0) return;
+    char message[192];
+    snprintf(message, sizeof(message),
+             "usb-hid-keyboard device removed via %s generation=%u (%s), waiting for a keyboard to return",
+             service_names[bound], hid.generation, reason);
+    jmod_log(message);
+    clients[bound].generation = 0;
+    bound = -1;
+    memset(&hid, 0, sizeof(hid));
+    memset(previous_keys, 0, sizeof(previous_keys));
+}
+
+static void configure_keyboard(void) {
     uint8_t setup[8];
     usb_make_setup(setup, 0x21, 0x0b, 0, (uint16_t)hid.interface_number, 0);
     int protocol_result = hid_control(setup, NULL, 0);
     usb_make_setup(setup, 0x21, 0x0a, 0, (uint16_t)hid.interface_number, 0);
     int idle_result = hid_control(setup, NULL, 0);
+    memset(previous_keys, 0, sizeof(previous_keys));
+    update_leds();
+    char message[224];
+    snprintf(message, sizeof(message),
+             "usb-hid-keyboard ready %04x:%04x via %s generation=%u interrupt-in=%u/%u boot-protocol=%s set-idle=%s",
+             hid.vendor, hid.product, service_names[bound], hid.generation,
+             hid.interrupt_ep, hid.interrupt_max,
+             protocol_result >= 0 ? "set" : "assumed",
+             idle_result >= 0 ? "set" : "assumed");
+    jmod_log(message);
+}
+
+static void poll_hosts(uint64_t now) {
+    int candidate = -1;
+    struct usb_hid_info candidate_info;
+    memset(&candidate_info, 0, sizeof(candidate_info));
+    for (int i = 0; i < 3; i++) {
+        if (clients[i].fd < 0) {
+            if (now < reconnect_after_ms[i]) continue;
+            int fd = ipc_connect(service_names[i], 0);
+            if (fd < 0) {
+                reconnect_after_ms[i] = now + 1000;
+                continue;
+            }
+            clients[i].fd = fd;
+            clients[i].next_id = 0;
+            clients[i].generation = 0;
+        }
+        int result = usb_client_call(&clients[i], USB_IPC_OP_QUERY_HID, NULL,
+                                     NULL, 0, 1000, 700);
+        if (result == -EIO) {
+            close(clients[i].fd);
+            clients[i].fd = -1;
+            reconnect_after_ms[i] = now + 500;
+            if (bound == i) unbind_keyboard("controller connection lost");
+            continue;
+        }
+        if (result == -ETIMEDOUT) continue;
+        struct usb_hid_info info;
+        memcpy(&info, &clients[i].response.device, sizeof(info));
+        if (bound == i &&
+            (!info.present || info.generation != hid.generation)) {
+            unbind_keyboard(info.present ? "device replaced"
+                                         : "device disconnected");
+        }
+        if (info.present && candidate < 0 && bound != i) {
+            candidate = i;
+            candidate_info = info;
+        }
+    }
+    if (bound < 0 && candidate >= 0) {
+        bound = candidate;
+        hid = candidate_info;
+        clients[candidate].generation = candidate_info.generation;
+        configure_keyboard();
+    }
+}
+
+int jmod_driver_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    bound = -1;
+    for (int i = 0; i < 3; i++) clients[i].fd = -1;
     struct jmod_register reg;
     memset(&reg, 0, sizeof(reg));
     reg.type = JMOD_TYPE_KEYBOARD;
     strncpy(reg.name, "usb-hid-keyboard", sizeof(reg.name) - 1);
     if (jmod_register_interface(&reg) != 0) {
         jmod_log("usb-hid-keyboard: failed to register keyboard interface");
-        close(ipc_fd);
         return 1;
     }
-    update_leds();
     jmod_ready();
-    char message[224];
-    snprintf(message, sizeof(message),
-             "usb-hid-keyboard ready %04x:%04x via %s interrupt-in=%u/%u boot-protocol=%s set-idle=%s",
-             hid.vendor, hid.product, service_name, hid.interrupt_ep,
-             hid.interrupt_max, protocol_result >= 0 ? "set" : "assumed",
-             idle_result >= 0 ? "set" : "assumed");
-    jmod_log(message);
+    jmod_log("usb-hid-keyboard registered for USB hotplug, waiting for a boot keyboard on usb-uhci, usb-ehci or usb-xhci");
     int errors = 0;
-    int controller_lost = 0;
+    uint64_t next_query_ms = 0;
     while (!jmod_should_stop()) {
+        uint64_t now = usb_now_ms();
+        if (bound < 0) {
+            if (now >= next_query_ms) {
+                poll_hosts(now);
+                next_query_ms = usb_now_ms() + 250;
+            }
+            if (bound < 0) {
+                usleep(50000);
+                continue;
+            }
+        }
         uint8_t report[8];
         memset(report, 0, sizeof(report));
         int result = ipc_call(USB_IPC_OP_INTERRUPT_IN, NULL, report,
                               sizeof(report), 300);
         if (result == -ETIMEDOUT) {
             errors = 0;
+            if (usb_now_ms() >= next_query_ms) {
+                poll_hosts(usb_now_ms());
+                next_query_ms = usb_now_ms() + 1000;
+            }
+            continue;
+        }
+        if (result == -ENODEV) {
+            unbind_keyboard("device disconnected");
+            errors = 0;
+            next_query_ms = 0;
             continue;
         }
         if (result < 0) {
-            struct pollfd pfd;
-            pfd.fd = ipc_fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR))) {
-                controller_lost = 1;
-                break;
+            if (result == USB_IPC_STALL) {
+                uint8_t setup[8];
+                usb_make_setup(setup, 0x02, 1, 0,
+                               (uint16_t)(0x80U | hid.interrupt_ep), 0);
+                hid_control(setup, NULL, 0);
             }
-            if (++errors > 50) {
-                controller_lost = 1;
-                break;
+            if (++errors > 20) {
+                poll_hosts(usb_now_ms());
+                errors = 0;
+                if (bound >= 0) usleep(100000);
+            } else {
+                usleep(50000);
             }
-            usleep(50000);
             continue;
         }
         errors = 0;
         if (result >= 3) process_report(report);
     }
-    close(ipc_fd);
-    if (controller_lost) {
-        jmod_log("USB host controller connection lost, usb-hid-keyboard removed");
-        return 1;
+    for (int i = 0; i < 3; i++) {
+        if (clients[i].fd >= 0) close(clients[i].fd);
     }
+    char message[128];
     snprintf(message, sizeof(message), "usb-hid-keyboard stopping keys=%llu",
              (unsigned long long)keys_injected);
     jmod_log(message);

@@ -37,4 +37,25 @@ int getaddrinfo(const char *node, const char *service,
                 const struct addrinfo *hints, struct addrinfo **result);
 void freeaddrinfo(struct addrinfo *result);
 const char *gai_strerror(int error);
+#define AI_NUMERICSERV 1024
+#define AI_V4MAPPED 2048
+#define AI_ALL 4096
+#define AI_ADDRCONFIG 32
+#define NI_NUMERICHOST 1
+#define NI_NUMERICSERV 2
+#define NI_NOFQDN 4
+#define NI_NAMEREQD 8
+#define NI_DGRAM 16
+#define NI_MAXHOST 1025
+#define NI_MAXSERV 32
+int getnameinfo(const struct sockaddr *addr, socklen_t addrlen, char *host,
+                socklen_t hostlen, char *serv, socklen_t servlen, int flags);
+struct servent {
+    char *s_name;
+    char **s_aliases;
+    int s_port;
+    char *s_proto;
+};
+struct servent *getservbyname(const char *name, const char *proto);
+struct servent *getservbyport(int port, const char *proto);
 #endif

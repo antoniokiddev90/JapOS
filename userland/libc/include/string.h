@@ -29,4 +29,16 @@ char *strpbrk(const char *s, const char *accept);
 char *strtok(char *str, const char *delim);
 char *strtok_r(char *str, const char *delim, char **saveptr);
 char *strerror(int errnum);
+char *stpcpy(char *dst, const char *src);
+char *stpncpy(char *dst, const char *src, size_t n);
+void *mempcpy(void *dst, const void *src, size_t n);
+void *rawmemchr(const void *s, int c);
+char *strchrnul(const char *s, int c);
+void *memmem(const void *haystack, size_t haystack_len, const void *needle, size_t needle_len);
+char *strcasestr(const char *haystack, const char *needle);
+size_t strlcpy(char *dst, const char *src, size_t size);
+size_t strlcat(char *dst, const char *src, size_t size);
+void explicit_bzero(void *s, size_t n);
+int strerror_r(int errnum, char *buf, size_t buflen);
+char *strsignal(int sig);
 #endif

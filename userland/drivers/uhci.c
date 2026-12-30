@@ -37,6 +37,14 @@ struct uhci_qh {
     uint32_t reserved[6];
 };
 
+enum uhci_port_state {
+    UHCI_PORT_EMPTY = 0,
+    UHCI_PORT_SETTLING,
+    UHCI_PORT_CLAIMED_BOT,
+    UHCI_PORT_CLAIMED_HID,
+    UHCI_PORT_IGNORED
+};
+
 struct uhci_state {
     uint32_t io_base;
     uint8_t *dma;
@@ -46,6 +54,16 @@ struct uhci_state {
     int toggle_in;
     int toggle_out;
     int toggle_intr;
+    int bot_port;
+    int hid_port;
+    int watch_port;
+    uint32_t bot_generation;
+    uint32_t hid_generation;
+    enum uhci_port_state port_state[2];
+    uint64_t port_since_ms[2];
+    int port_attempts[2];
+    int port_slot_busy[2];
+    uint64_t last_poll_ms;
 };
 
 static struct uhci_state state;
@@ -101,6 +119,9 @@ static int uhci_transfer(uint32_t address, uint32_t speed, uint8_t pid,
         tds[i].buffer = dma_phys32(UHCI_DATA_OFF + offset);
         current_toggle ^= 1;
     }
+    if (state.watch_port >= 0 &&
+        !(reg_read16(UHCI_PORTSC + (uint32_t)state.watch_port * 2) & 0x0001U))
+        return -ENODEV;
     barrier();
     struct uhci_qh *qh = queue_head();
     qh->element = dma_phys32(UHCI_TD_OFF);
@@ -108,6 +129,12 @@ static int uhci_transfer(uint32_t address, uint32_t speed, uint8_t pid,
     uint32_t waited = 0;
     int result = -ETIMEDOUT;
     for (;;) {
+        if (state.watch_port >= 0 &&
+            !(reg_read16(UHCI_PORTSC + (uint32_t)state.watch_port * 2) &
+              0x0001U)) {
+            result = -ENODEV;
+            break;
+        }
         int active = 0;
         int error = 0;
         for (uint32_t i = 0; i < packets; i++) {
@@ -205,9 +232,11 @@ static int uhci_control_dev(uint32_t address, uint32_t speed, uint32_t ep0_max,
 static int uhci_control(void *ctx, const uint8_t setup[8], uint8_t *data,
                         uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
+    state.watch_port = state.bot_port;
     int result = uhci_control_dev(state.device.address, state.device.speed,
                                   state.device.ep0_max, setup, data, length,
                                   timeout_ms);
+    state.watch_port = -1;
     if (result < 0) return result;
     if (setup[0] == 0x02 && setup[1] == 1 && setup[2] == 0 && setup[3] == 0) {
         if (setup[4] & 0x80) state.toggle_in = 0;
@@ -223,9 +252,11 @@ static int uhci_control(void *ctx, const uint8_t setup[8], uint8_t *data,
 static int uhci_hid_control(void *ctx, const uint8_t setup[8], uint8_t *data,
                             uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
+    state.watch_port = state.hid_port;
     int result = uhci_control_dev(state.hid.address, state.hid.speed,
                                   state.hid.ep0_max, setup, data, length,
                                   timeout_ms);
+    state.watch_port = -1;
     if (result < 0) return result;
     if (setup[0] == 0x02 && setup[1] == 1 && setup[2] == 0 && setup[3] == 0 &&
         (setup[4] & 0x80))
@@ -236,13 +267,18 @@ static int uhci_hid_control(void *ctx, const uint8_t setup[8], uint8_t *data,
 static int uhci_bulk(void *ctx, int direction_in, uint8_t endpoint, uint8_t *data,
                      uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
+    state.watch_port = state.bot_port;
+    int result;
     if (direction_in)
-        return uhci_transfer(state.device.address, state.device.speed,
-                             UHCI_PID_IN, endpoint, &state.toggle_in, data,
-                             length, state.device.bulk_in_max, timeout_ms);
-    return uhci_transfer(state.device.address, state.device.speed,
-                         UHCI_PID_OUT, endpoint, &state.toggle_out, data,
-                         length, state.device.bulk_out_max, timeout_ms);
+        result = uhci_transfer(state.device.address, state.device.speed,
+                               UHCI_PID_IN, endpoint, &state.toggle_in, data,
+                               length, state.device.bulk_in_max, timeout_ms);
+    else
+        result = uhci_transfer(state.device.address, state.device.speed,
+                               UHCI_PID_OUT, endpoint, &state.toggle_out, data,
+                               length, state.device.bulk_out_max, timeout_ms);
+    state.watch_port = -1;
+    return result;
 }
 
 static int uhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
@@ -250,15 +286,22 @@ static int uhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
                              uint32_t timeout_ms) {
     (void)ctx;
     (void)direction_in;
-    return uhci_transfer(state.hid.address, state.hid.speed, UHCI_PID_IN,
-                         endpoint, &state.toggle_intr, data, length,
-                         state.hid.interrupt_max, timeout_ms);
+    state.watch_port = state.hid_port;
+    int result = uhci_transfer(state.hid.address, state.hid.speed,
+                               UHCI_PID_IN, endpoint, &state.toggle_intr, data,
+                               length, state.hid.interrupt_max, timeout_ms);
+    state.watch_port = -1;
+    return result;
 }
 
 static int enumerate_port(int port, uint32_t address) {
-    uint32_t offset = UHCI_PORTSC + port * 2;
+    state.watch_port = port;
+    uint32_t offset = UHCI_PORTSC + (uint32_t)port * 2;
     uint16_t portsc = reg_read16(offset);
-    if (!(portsc & 0x0001U)) return -ENODEV;
+    if (!(portsc & 0x0001U)) {
+        state.watch_port = -1;
+        return -ENODEV;
+    }
     reg_write16(offset, 0x0200U);
     usleep(60000);
     reg_write16(offset, 0x0000U);
@@ -269,7 +312,10 @@ static int enumerate_port(int port, uint32_t address) {
         if (portsc & 0x0004U) break;
         usleep(1000);
     }
-    if (!(portsc & 0x0004U)) return -EIO;
+    if (!(portsc & 0x0004U)) {
+        state.watch_port = -1;
+        return -EIO;
+    }
     reg_write16(offset, (uint16_t)(0x0004U | 0x0002U | 0x0008U));
     usleep(20000);
     struct usb_device_info current;
@@ -282,33 +328,53 @@ static int enumerate_port(int port, uint32_t address) {
     usb_make_setup(setup, 0x80, 6, 0x0100, 0, 8);
     int result = uhci_control_dev(current.address, current.speed,
                                   current.ep0_max, setup, descriptor, 8, 2000);
-    if (result < 8) return result < 0 ? result : -EIO;
+    if (result < 8) {
+        state.watch_port = -1;
+        return result < 0 ? result : -EIO;
+    }
     uint32_t ep0_max = descriptor[7];
-    if (ep0_max != 8 && ep0_max != 16 && ep0_max != 32 && ep0_max != 64)
+    if (ep0_max != 8 && ep0_max != 16 && ep0_max != 32 && ep0_max != 64) {
+        state.watch_port = -1;
         return -EIO;
+    }
     current.ep0_max = ep0_max;
     usb_make_setup(setup, 0x00, 5, (uint16_t)address, 0, 0);
     result = uhci_control_dev(current.address, current.speed, current.ep0_max,
                               setup, descriptor, 0, 2000);
-    if (result < 0) return result;
+    if (result < 0) {
+        state.watch_port = -1;
+        return result;
+    }
     usleep(10000);
     current.address = address;
     usb_make_setup(setup, 0x80, 6, 0x0100, 0, 18);
     result = uhci_control_dev(current.address, current.speed, current.ep0_max,
                               setup, descriptor, 18, 2000);
-    if (result < 18) return result < 0 ? result : -EIO;
+    if (result < 18) {
+        state.watch_port = -1;
+        return result < 0 ? result : -EIO;
+    }
     current.vendor = descriptor[8] | (descriptor[9] << 8);
     current.product = descriptor[10] | (descriptor[11] << 8);
     usb_make_setup(setup, 0x80, 6, 0x0200, 0, 9);
     result = uhci_control_dev(current.address, current.speed, current.ep0_max,
                               setup, descriptor, 9, 2000);
-    if (result < 9) return result < 0 ? result : -EIO;
+    if (result < 9) {
+        state.watch_port = -1;
+        return result < 0 ? result : -EIO;
+    }
     uint32_t total = descriptor[2] | (descriptor[3] << 8);
-    if (total < 9 || total > sizeof(descriptor)) return -EIO;
+    if (total < 9 || total > sizeof(descriptor)) {
+        state.watch_port = -1;
+        return -EIO;
+    }
     usb_make_setup(setup, 0x80, 6, 0x0200, 0, (uint16_t)total);
     result = uhci_control_dev(current.address, current.speed, current.ep0_max,
                               setup, descriptor, total, 2000);
-    if (result < (int)total) return result < 0 ? result : -EIO;
+    if (result < (int)total) {
+        state.watch_port = -1;
+        return result < 0 ? result : -EIO;
+    }
     struct usb_device_info bot = current;
     struct usb_hid_info hid;
     memset(&hid, 0, sizeof(hid));
@@ -319,25 +385,143 @@ static int enumerate_port(int port, uint32_t address) {
     hid.ep0_max = current.ep0_max;
     int is_bot = usb_parse_bot_config(descriptor, total, &bot) == 0;
     int is_hid = usb_parse_hid_config(descriptor, total, &hid) == 0;
-    uint32_t config_value;
-    if (is_bot && !state.device.present) config_value = bot.config_value;
-    else if (is_hid && !state.hid.present) config_value = hid.config_value;
-    else return -ENODEV;
+    int take_bot = is_bot && !state.device.present;
+    int take_hid = !take_bot && is_hid && !state.hid.present;
+    if (!take_bot && !take_hid) {
+        state.port_slot_busy[port] =
+            (is_bot && state.device.present ? 1 : 0) |
+            (is_hid && state.hid.present ? 2 : 0);
+        reg_write16(offset, 0x000aU);
+        state.watch_port = -1;
+        return USB_ENUM_IGNORED;
+    }
+    uint32_t config_value = take_bot ? bot.config_value : hid.config_value;
     usb_make_setup(setup, 0x00, 9, (uint16_t)config_value, 0, 0);
     result = uhci_control_dev(current.address, current.speed, current.ep0_max,
                               setup, descriptor, 0, 2000);
-    if (result < 0) return result;
-    if (is_bot && !state.device.present) {
+    if (result < 0) {
+        state.watch_port = -1;
+        return result;
+    }
+    if (take_bot) {
         state.device = bot;
         state.device.present = 1;
+        state.device.port = (uint32_t)port;
+        state.device.generation = usb_next_generation(&state.bot_generation);
+        state.bot_port = port;
         state.toggle_in = 0;
         state.toggle_out = 0;
+        state.port_state[port] = UHCI_PORT_CLAIMED_BOT;
     } else {
         state.hid = hid;
         state.hid.present = 1;
+        state.hid.port = (uint32_t)port;
+        state.hid.generation = usb_next_generation(&state.hid_generation);
+        state.hid_port = port;
         state.toggle_intr = 0;
+        state.port_state[port] = UHCI_PORT_CLAIMED_HID;
     }
-    return 0;
+    state.port_attempts[port] = 0;
+    state.port_slot_busy[port] = 0;
+    state.watch_port = -1;
+    return USB_ENUM_CLAIMED;
+}
+
+static void uhci_teardown_port(int port) {
+    if (state.bot_port == port && state.device.present) {
+        uint32_t vendor = state.device.vendor;
+        uint32_t product = state.device.product;
+        uint32_t generation = usb_next_generation(&state.bot_generation);
+        memset(&state.device, 0, sizeof(state.device));
+        state.device.generation = generation;
+        state.device.port = (uint32_t)port;
+        state.bot_port = -1;
+        state.toggle_in = 0;
+        state.toggle_out = 0;
+        usb_hotplug_event("usb-uhci", 0, 0, (uint32_t)port, generation,
+                          vendor, product);
+    }
+    if (state.hid_port == port && state.hid.present) {
+        uint32_t vendor = state.hid.vendor;
+        uint32_t product = state.hid.product;
+        uint32_t generation = usb_next_generation(&state.hid_generation);
+        memset(&state.hid, 0, sizeof(state.hid));
+        state.hid.generation = generation;
+        state.hid.port = (uint32_t)port;
+        state.hid_port = -1;
+        state.toggle_intr = 0;
+        usb_hotplug_event("usb-uhci", 0, 1, (uint32_t)port, generation,
+                          vendor, product);
+    }
+}
+
+static void uhci_poll(void *ctx) {
+    (void)ctx;
+    uint64_t now = usb_now_ms();
+    if (now - state.last_poll_ms < 100) return;
+    state.last_poll_ms = now;
+    for (int port = 0; port < 2; port++) {
+        uint32_t offset = UHCI_PORTSC + (uint32_t)port * 2;
+        uint16_t portsc = reg_read16(offset);
+        if (portsc & 0x000aU)
+            reg_write16(offset, (uint16_t)((portsc & 0x0004U) | 0x000aU));
+        int connected = (portsc & 0x0001U) != 0;
+        if (!connected) {
+            if (state.port_state[port] != UHCI_PORT_EMPTY)
+                uhci_teardown_port(port);
+            state.port_state[port] = UHCI_PORT_EMPTY;
+            state.port_attempts[port] = 0;
+            state.port_slot_busy[port] = 0;
+            continue;
+        }
+        if (state.port_state[port] == UHCI_PORT_CLAIMED_BOT ||
+            state.port_state[port] == UHCI_PORT_CLAIMED_HID)
+            continue;
+        if (state.port_state[port] == UHCI_PORT_EMPTY) {
+            state.port_state[port] = UHCI_PORT_SETTLING;
+            state.port_since_ms[port] = now;
+            continue;
+        }
+        if (state.port_state[port] == UHCI_PORT_IGNORED &&
+            !((state.port_slot_busy[port] & 1) && !state.device.present) &&
+            !((state.port_slot_busy[port] & 2) && !state.hid.present))
+            continue;
+        if (now - state.port_since_ms[port] < 150) continue;
+        int result = enumerate_port(port, (uint32_t)(port + 1));
+        if (result == USB_ENUM_CLAIMED) {
+            if (state.port_state[port] == UHCI_PORT_CLAIMED_BOT)
+                usb_hotplug_event("usb-uhci", 1, 0, (uint32_t)port,
+                                  state.device.generation,
+                                  state.device.vendor, state.device.product);
+            else
+                usb_hotplug_event("usb-uhci", 1, 1, (uint32_t)port,
+                                  state.hid.generation, state.hid.vendor,
+                                  state.hid.product);
+        } else if (result == USB_ENUM_IGNORED) {
+            state.port_state[port] = UHCI_PORT_IGNORED;
+            state.port_since_ms[port] = now;
+            char message[128];
+            snprintf(message, sizeof(message),
+                     "usb-hotplug: ignoring unsupported or duplicate USB device service=usb-uhci port=%d",
+                     port);
+            jmod_log(message);
+        } else if (result == -ENODEV) {
+            state.port_state[port] = UHCI_PORT_EMPTY;
+            state.port_attempts[port] = 0;
+        } else {
+            state.port_attempts[port]++;
+            state.port_since_ms[port] = now + 850;
+            if (state.port_attempts[port] >= 5) {
+                state.port_state[port] = UHCI_PORT_IGNORED;
+                state.port_slot_busy[port] = 0;
+                char message[128];
+                snprintf(message, sizeof(message),
+                         "usb-hotplug: enumeration failed repeatedly service=usb-uhci port=%d result=%d, waiting for replug",
+                         port, result);
+                jmod_log(message);
+            }
+        }
+    }
 }
 
 static void uhci_shutdown(void *ctx) {
@@ -352,6 +536,9 @@ int jmod_driver_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     memset(&state, 0, sizeof(state));
+    state.bot_port = -1;
+    state.hid_port = -1;
+    state.watch_port = -1;
     uint32_t command = 0;
     if (jmod_pci_config(0, 0x04, 2, &command) != 0) return 1;
     command |= 0x0007U;
@@ -392,7 +579,8 @@ int jmod_driver_main(int argc, char **argv) {
     usleep(20000);
     for (int port = 0; port < 2; port++) {
         if (state.device.present && state.hid.present) break;
-        enumerate_port(port, (uint32_t)(port + 1));
+        if (enumerate_port(port, (uint32_t)(port + 1)) == USB_ENUM_IGNORED)
+            state.port_state[port] = UHCI_PORT_IGNORED;
     }
     struct usb_host_ops ops;
     memset(&ops, 0, sizeof(ops));
@@ -404,5 +592,6 @@ int jmod_driver_main(int argc, char **argv) {
     ops.hid_device = &state.hid;
     ops.hid_control = uhci_hid_control;
     ops.interrupt_in = uhci_interrupt_in;
+    ops.poll = uhci_poll;
     return usb_host_serve(&ops);
 }

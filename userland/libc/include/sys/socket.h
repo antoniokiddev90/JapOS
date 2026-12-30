@@ -2,14 +2,19 @@
 #define SYS_SOCKET_H
 #include <stddef.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 #define AF_UNSPEC 0
 #define AF_UNIX 1
 #define AF_INET 2
+#define AF_INET6 10
+#define AF_PACKET 17
 #define PF_UNSPEC AF_UNSPEC
 #define PF_UNIX AF_UNIX
 #define PF_INET AF_INET
+#define PF_INET6 AF_INET6
+#define PF_PACKET AF_PACKET
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
@@ -37,10 +42,6 @@ typedef unsigned short sa_family_t;
 struct sockaddr {
     sa_family_t sa_family;
     char sa_data[14];
-};
-struct iovec {
-    void *iov_base;
-    size_t iov_len;
 };
 struct msghdr {
     void *msg_name;

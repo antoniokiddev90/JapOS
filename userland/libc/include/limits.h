@@ -23,4 +23,18 @@
 #define NAME_MAX 255
 #define PIPE_BUF 4096
 #define OPEN_MAX 64
+#define WORD_BIT 32
+#define SSIZE_MAX 9223372036854775807L
+#define NZERO 20
+#define ARG_MAX 131072
+#define CHILD_MAX 256
+#define HOST_NAME_MAX 64
+#define LOGIN_NAME_MAX 32
+#define TTY_NAME_MAX 32
+#define TZNAME_MAX 32
+#define RE_DUP_MAX 255
+#define STREAM_MAX 64
+#define SYMLOOP_MAX 8
+#define MAX_CANON 255
+#define MAX_INPUT 255
 #endif

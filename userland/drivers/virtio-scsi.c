@@ -193,6 +193,7 @@ static int setup_queue(int index) {
     queue->desc = (struct vring_desc *)memory;
     queue->avail = (volatile uint16_t *)(memory + queue->avail_offset);
     queue->used = (volatile uint16_t *)(memory + queue->used_offset);
+    queue->avail[0] = 1;
     queue->avail_idx = 0;
     queue->last_used_idx = 0;
     if (modern) {

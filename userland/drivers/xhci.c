@@ -27,6 +27,7 @@ struct xhci_ring {
 struct xhci_dev {
     struct usb_device_info info;
     struct usb_hid_info hid;
+    int in_use;
     int is_hid;
     uint32_t slot;
     uint32_t port;
@@ -55,11 +56,26 @@ struct xhci_state {
     uint32_t event_dequeue;
     int event_cycle;
     struct xhci_dev devs[2];
-    uint32_t dev_count;
     struct xhci_dev *bot;
     struct xhci_dev *hid;
-    struct usb_device_info empty_device;
-    struct usb_hid_info empty_hid;
+    struct usb_device_info bot_info;
+    struct usb_hid_info hid_info;
+    uint32_t bot_generation;
+    uint32_t hid_generation;
+    int watch_port;
+    uint32_t port_state[65];
+    uint64_t port_since_ms[65];
+    int port_attempts[65];
+    int port_slot_busy[65];
+    uint64_t last_poll_ms;
+};
+
+enum xhci_port_state {
+    XHCI_PORT_EMPTY = 0,
+    XHCI_PORT_SETTLING,
+    XHCI_PORT_CLAIMED_BOT,
+    XHCI_PORT_CLAIMED_HID,
+    XHCI_PORT_IGNORED
 };
 
 static struct xhci_state state;
@@ -120,37 +136,61 @@ static uint64_t ring_push(struct xhci_ring *ring, uint64_t parameter,
     }
     return address;
 }
+static int consume_event(uint32_t event[4]) {
+    volatile uint32_t *trb = trb_at(XHCI_EVENT_RING_OFF, state.event_dequeue);
+    uint32_t control = trb[3];
+    if ((int)(control & 1U) != state.event_cycle) return -EAGAIN;
+    event[0] = trb[0];
+    event[1] = trb[1];
+    event[2] = trb[2];
+    event[3] = control;
+    state.event_dequeue++;
+    if (state.event_dequeue == XHCI_RING_TRBS) {
+        state.event_dequeue = 0;
+        state.event_cycle ^= 1;
+    }
+    uint32_t interrupter = state.runtime_offset + 0x20;
+    uint64_t erdp = dma_phys(XHCI_EVENT_RING_OFF +
+                             state.event_dequeue * 16) | (1U << 3);
+    reg_write(interrupter + 0x18, (uint32_t)erdp);
+    reg_write(interrupter + 0x1c, (uint32_t)(erdp >> 32));
+    reg_write(interrupter, 3U);
+    return 0;
+}
+
+static uint32_t portsc_read(uint32_t port) {
+    return reg_read(state.op_offset + 0x400 + (port - 1) * 16);
+}
+
 static int wait_event(uint32_t timeout_ms, uint32_t event[4]) {
     uint32_t waited = 0;
     for (;;) {
-        volatile uint32_t *trb = trb_at(XHCI_EVENT_RING_OFF, state.event_dequeue);
-        uint32_t control = trb[3];
-        if ((int)(control & 1U) == state.event_cycle) {
-            event[0] = trb[0];
-            event[1] = trb[1];
-            event[2] = trb[2];
-            event[3] = control;
-            state.event_dequeue++;
-            if (state.event_dequeue == XHCI_RING_TRBS) {
-                state.event_dequeue = 0;
-                state.event_cycle ^= 1;
-            }
-            uint32_t interrupter = state.runtime_offset + 0x20;
-            uint64_t erdp = dma_phys(XHCI_EVENT_RING_OFF +
-                                     state.event_dequeue * 16) | (1U << 3);
-            reg_write(interrupter + 0x18, (uint32_t)erdp);
-            reg_write(interrupter + 0x1c, (uint32_t)(erdp >> 32));
-            reg_write(interrupter, 3U);
-            return 0;
-        }
+        if (consume_event(event) == 0) return 0;
+        if (state.watch_port > 0 &&
+            !(portsc_read((uint32_t)state.watch_port) & 1U))
+            return -ENODEV;
         if (waited >= timeout_ms) return -ETIMEDOUT;
         usleep(200);
         waited++;
     }
 }
+
+static void drain_events(void) {
+    for (;;) {
+        volatile uint32_t *trb = trb_at(XHCI_EVENT_RING_OFF,
+                                        state.event_dequeue);
+        if ((int)(trb[3] & 1U) != state.event_cycle) return;
+        uint32_t event_type = (trb[3] >> 10) & 0x3fU;
+        if (event_type == 32U) return;
+        uint32_t event[4];
+        if (consume_event(event) != 0) return;
+    }
+}
 static int xhci_command(uint32_t type, uint64_t parameter, uint32_t status,
                         uint32_t control_extra, uint32_t timeout_ms,
                         uint32_t event[4]) {
+    int saved_watch = state.watch_port;
+    state.watch_port = 0;
     ring_push(&state.command_ring, parameter, status,
               (type << 10) | control_extra);
     barrier();
@@ -158,15 +198,22 @@ static int xhci_command(uint32_t type, uint64_t parameter, uint32_t status,
     uint32_t waited = 0;
     for (;;) {
         uint32_t remaining = timeout_ms > waited ? timeout_ms - waited : 0;
-        if (wait_event(remaining, event) != 0) return -ETIMEDOUT;
+        if (wait_event(remaining, event) != 0) {
+            state.watch_port = saved_watch;
+            return -ETIMEDOUT;
+        }
         uint32_t event_type = (event[3] >> 10) & 0x3fU;
         if (event_type == 33U) {
             uint32_t code = event[2] >> 24;
+            state.watch_port = saved_watch;
             if (code == 1U) return 0;
             return code == 6U ? USB_IPC_STALL : -EIO;
         }
         waited++;
-        if (waited > timeout_ms) return -ETIMEDOUT;
+        if (waited > timeout_ms) {
+            state.watch_port = saved_watch;
+            return -ETIMEDOUT;
+        }
     }
 }
 static uint32_t *input_context(uint32_t index) {
@@ -200,6 +247,23 @@ static int reset_endpoint(struct xhci_dev *dev, uint32_t endpoint,
     struct xhci_ring *ring = direction_in ? &dev->in_ring : &dev->out_ring;
     uint32_t event[4];
     int result = xhci_command(14, 0, 0, (dci << 16) | (dev->slot << 24),
+                              2000, event);
+    if (result != 0) return result;
+    uint64_t dequeue = dma_phys(ring->offset + ring->enqueue * 16) |
+                       (uint64_t)ring->cycle;
+    if (direction_in && dev->is_hid) dev->intr_pending = 0;
+    return xhci_command(16, dequeue, 0, (dci << 16) | (dev->slot << 24),
+                        2000, event);
+}
+
+static int stop_endpoint(struct xhci_dev *dev, uint32_t endpoint,
+                         int direction_in) {
+    uint32_t dci = endpoint * 2 + (direction_in ? 1U : 0U);
+    struct xhci_ring *ring = endpoint == 0 ? &dev->ep0_ring
+                             : direction_in ? &dev->in_ring
+                                            : &dev->out_ring;
+    uint32_t event[4];
+    int result = xhci_command(15, 0, 0, (dci << 16) | (dev->slot << 24),
                               2000, event);
     if (result != 0) return result;
     uint64_t dequeue = dma_phys(ring->offset + ring->enqueue * 16) |
@@ -250,7 +314,12 @@ static int xhci_control_dev(struct xhci_dev *dev, const uint8_t setup[8],
     for (;;) {
         uint32_t event[4];
         uint32_t remaining = timeout_ms > waited ? timeout_ms - waited : 0;
-        if (wait_event(remaining, event) != 0) return -ETIMEDOUT;
+        int wait_result = wait_event(remaining, event);
+        if (wait_result != 0) {
+            if (wait_result == -ENODEV) return -ENODEV;
+            stop_endpoint(dev, 0, 1);
+            return -ETIMEDOUT;
+        }
         waited++;
         uint32_t event_type = (event[3] >> 10) & 0x3fU;
         if (event_type != 32U) continue;
@@ -274,7 +343,10 @@ static int xhci_control_dev(struct xhci_dev *dev, const uint8_t setup[8],
             if (actual < 0) actual = (int)length;
             break;
         }
-        if (waited > timeout_ms) return -ETIMEDOUT;
+        if (waited > timeout_ms) {
+            stop_endpoint(dev, 0, 1);
+            return -ETIMEDOUT;
+        }
     }
     if (setup[0] == 0x02 && setup[1] == 1 && setup[2] == 0 && setup[3] == 0) {
         reset_endpoint(dev, setup[4] & 0x0fU, (setup[4] & 0x80) != 0);
@@ -286,17 +358,23 @@ static int xhci_control(void *ctx, const uint8_t setup[8], uint8_t *data,
                         uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
     if (!state.bot) return -ENODEV;
-    return xhci_control_dev(state.bot, setup, data, length, timeout_ms);
+    state.watch_port = (int)state.bot->port;
+    int result = xhci_control_dev(state.bot, setup, data, length, timeout_ms);
+    state.watch_port = 0;
+    return result;
 }
 
 static int xhci_hid_control(void *ctx, const uint8_t setup[8], uint8_t *data,
                             uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
     if (!state.hid) return -ENODEV;
-    return xhci_control_dev(state.hid, setup, data, length, timeout_ms);
+    state.watch_port = (int)state.hid->port;
+    int result = xhci_control_dev(state.hid, setup, data, length, timeout_ms);
+    state.watch_port = 0;
+    return result;
 }
 
-static int xhci_bulk(void *ctx, int direction_in, uint8_t endpoint, uint8_t *data,
+static int xhci_bulk_dev(void *ctx, int direction_in, uint8_t endpoint, uint8_t *data,
                      uint32_t length, uint32_t timeout_ms) {
     (void)ctx;
     if (!state.bot) return -ENODEV;
@@ -314,7 +392,12 @@ static int xhci_bulk(void *ctx, int direction_in, uint8_t endpoint, uint8_t *dat
     for (;;) {
         uint32_t event[4];
         uint32_t remaining = timeout_ms > waited ? timeout_ms - waited : 0;
-        if (wait_event(remaining, event) != 0) return -ETIMEDOUT;
+        int wait_result = wait_event(remaining, event);
+        if (wait_result != 0) {
+            if (wait_result == -ENODEV) return -ENODEV;
+            stop_endpoint(dev, endpoint, direction_in);
+            return -ETIMEDOUT;
+        }
         waited++;
         uint32_t event_type = (event[3] >> 10) & 0x3fU;
         if (event_type != 32U) continue;
@@ -330,7 +413,17 @@ static int xhci_bulk(void *ctx, int direction_in, uint8_t endpoint, uint8_t *dat
     }
 }
 
-static int xhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
+static int xhci_bulk(void *ctx, int direction_in, uint8_t endpoint,
+                     uint8_t *data, uint32_t length, uint32_t timeout_ms) {
+    if (!state.bot) return -ENODEV;
+    state.watch_port = (int)state.bot->port;
+    int result = xhci_bulk_dev(ctx, direction_in, endpoint, data, length,
+                               timeout_ms);
+    state.watch_port = 0;
+    return result;
+}
+
+static int xhci_interrupt_dev(void *ctx, int direction_in, uint8_t endpoint,
                              uint8_t *data, uint32_t length,
                              uint32_t timeout_ms) {
     (void)ctx;
@@ -352,7 +445,11 @@ static int xhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
     for (;;) {
         uint32_t event[4];
         uint32_t remaining = timeout_ms > waited ? timeout_ms - waited : 0;
-        if (wait_event(remaining, event) != 0) return -ETIMEDOUT;
+        int wait_result = wait_event(remaining, event);
+        if (wait_result != 0) {
+            if (wait_result == -ENODEV) dev->intr_pending = 0;
+            return wait_result;
+        }
         waited++;
         uint32_t event_type = (event[3] >> 10) & 0x3fU;
         if (event_type != 32U) continue;
@@ -372,6 +469,17 @@ static int xhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
     }
 }
 
+static int xhci_interrupt_in(void *ctx, int direction_in, uint8_t endpoint,
+                             uint8_t *data, uint32_t length,
+                             uint32_t timeout_ms) {
+    if (!state.hid) return -ENODEV;
+    state.watch_port = (int)state.hid->port;
+    int result = xhci_interrupt_dev(ctx, direction_in, endpoint, data, length,
+                                    timeout_ms);
+    state.watch_port = 0;
+    return result;
+}
+
 static uint32_t interrupt_interval_value(struct xhci_dev *dev,
                                          uint32_t b_interval) {
     if (dev->speed_id >= 3) {
@@ -388,10 +496,22 @@ static uint32_t interrupt_interval_value(struct xhci_dev *dev,
 }
 
 static int enumerate_port(uint32_t port) {
-    if (state.dev_count >= 2) return -ENOSPC;
+    int dev_index = -1;
+    for (int i = 0; i < 2; i++) {
+        if (!state.devs[i].in_use) dev_index = i;
+    }
+    if (dev_index < 0) {
+        state.port_state[port] = XHCI_PORT_IGNORED;
+        state.port_slot_busy[port] = 3;
+        return USB_ENUM_IGNORED;
+    }
+    state.watch_port = (int)port;
     uint32_t offset = state.op_offset + 0x400 + (port - 1) * 16;
     uint32_t portsc = reg_read(offset);
-    if (!(portsc & 1U)) return -ENODEV;
+    if (!(portsc & 1U)) {
+        state.watch_port = 0;
+        return -ENODEV;
+    }
     reg_write(offset, (1U << 9) | (portsc & 0x00fe0000U));
     reg_write(offset, (1U << 9) | (1U << 4));
     int reset_done = 0;
@@ -405,20 +525,32 @@ static int enumerate_port(uint32_t port) {
     }
     reg_write(offset, (1U << 9) | (portsc & 0x00fe0000U));
     portsc = reg_read(offset);
-    if (!reset_done || !(portsc & (1U << 1))) return -EIO;
+    if (!reset_done || !(portsc & (1U << 1))) {
+        state.watch_port = 0;
+        return (portsc & 1U) ? -EIO : -ENODEV;
+    }
     usleep(20000);
-    struct xhci_dev *dev = &state.devs[state.dev_count];
+    struct xhci_dev *dev = &state.devs[dev_index];
     memset(dev, 0, sizeof(*dev));
+    dev->in_use = 1;
     dev->port = port;
     dev->speed_id = (portsc >> 10) & 0x0fU;
     if (dev->speed_id == 0) dev->speed_id = 3;
-    dev->ctx_offset = XHCI_DEVICE_CTX_OFF + state.dev_count * 4096U;
-    uint32_t ring_base = XHCI_DEV_RING_OFF + state.dev_count * 12288U;
+    dev->ctx_offset = XHCI_DEVICE_CTX_OFF + (uint32_t)dev_index * 4096U;
+    uint32_t ring_base = XHCI_DEV_RING_OFF + (uint32_t)dev_index * 12288U;
     uint32_t event[4];
     int result = xhci_command(9, 0, 0, 0, 2000, event);
-    if (result != 0) return result;
+    if (result != 0) {
+        dev->in_use = 0;
+        state.watch_port = 0;
+        return result;
+    }
     dev->slot = event[3] >> 24;
-    if (dev->slot == 0 || dev->slot > state.max_slots) return -EIO;
+    if (dev->slot == 0 || dev->slot > state.max_slots) {
+        dev->in_use = 0;
+        state.watch_port = 0;
+        return -EIO;
+    }
     ring_init(&dev->ep0_ring, ring_base);
     ring_init(&dev->out_ring, ring_base + 4096U);
     ring_init(&dev->in_ring, ring_base + 8192U);
@@ -495,8 +627,12 @@ static int enumerate_port(uint32_t port) {
     int take_bot = is_bot && !state.bot;
     int take_hid = !take_bot && is_hid && !state.hid;
     if (!take_bot && !take_hid) {
-        result = -ENODEV;
-        goto fail;
+        state.port_slot_busy[port] =
+            (is_bot && state.bot != NULL ? 1 : 0) |
+            (is_hid && state.hid != NULL ? 2 : 0);
+        state.port_state[port] = XHCI_PORT_IGNORED;
+        result = USB_ENUM_IGNORED;
+        goto disable_slot;
     }
     uint32_t config_value = take_bot ? bot.config_value : hid.config_value;
     usb_make_setup(setup, 0x00, 9, (uint16_t)config_value, 0, 0);
@@ -533,19 +669,143 @@ static int enumerate_port(uint32_t port) {
     if (result != 0) goto fail;
     if (take_bot) {
         dev->info.present = 1;
+        dev->info.port = port;
+        dev->info.generation = usb_next_generation(&state.bot_generation);
         state.bot = dev;
+        state.bot_info = dev->info;
+        state.port_state[port] = XHCI_PORT_CLAIMED_BOT;
     } else {
         dev->hid.present = 1;
+        dev->hid.port = port;
+        dev->hid.generation = usb_next_generation(&state.hid_generation);
         state.hid = dev;
+        state.hid_info = dev->hid;
+        state.port_state[port] = XHCI_PORT_CLAIMED_HID;
     }
-    state.dev_count++;
-    return 0;
+    state.port_attempts[port] = 0;
+    state.port_slot_busy[port] = 0;
+    state.watch_port = 0;
+    return USB_ENUM_CLAIMED;
 fail:
     if (result >= 0) result = -EIO;
 disable_slot:
     xhci_command(10, 0, 0, dev->slot << 24, 2000, event);
     dcbaa[dev->slot] = 0;
+    dev->in_use = 0;
+    dev->intr_pending = 0;
+    state.watch_port = 0;
     return result;
+}
+
+static void xhci_teardown_port(uint32_t port) {
+    uint32_t event[4];
+    uint64_t *dcbaa = (uint64_t *)(state.dma + XHCI_DCBAA_OFF);
+    if (state.bot && state.bot->port == port) {
+        struct xhci_dev *dev = state.bot;
+        uint32_t vendor = dev->info.vendor;
+        uint32_t product = dev->info.product;
+        xhci_command(10, 0, 0, dev->slot << 24, 2000, event);
+        dcbaa[dev->slot] = 0;
+        state.bot = NULL;
+        uint32_t generation = usb_next_generation(&state.bot_generation);
+        memset(&state.bot_info, 0, sizeof(state.bot_info));
+        state.bot_info.generation = generation;
+        state.bot_info.port = port;
+        dev->in_use = 0;
+        dev->intr_pending = 0;
+        usb_hotplug_event("usb-xhci", 0, 0, port, generation, vendor,
+                          product);
+    }
+    if (state.hid && state.hid->port == port) {
+        struct xhci_dev *dev = state.hid;
+        uint32_t vendor = dev->hid.vendor;
+        uint32_t product = dev->hid.product;
+        xhci_command(10, 0, 0, dev->slot << 24, 2000, event);
+        dcbaa[dev->slot] = 0;
+        state.hid = NULL;
+        uint32_t generation = usb_next_generation(&state.hid_generation);
+        memset(&state.hid_info, 0, sizeof(state.hid_info));
+        state.hid_info.generation = generation;
+        state.hid_info.port = port;
+        dev->in_use = 0;
+        dev->intr_pending = 0;
+        usb_hotplug_event("usb-xhci", 0, 1, port, generation, vendor,
+                          product);
+    }
+}
+
+static void xhci_poll(void *ctx) {
+    (void)ctx;
+    uint64_t now = usb_now_ms();
+    if (now - state.last_poll_ms < 100) return;
+    state.last_poll_ms = now;
+    drain_events();
+    uint32_t ports = state.max_ports > 64 ? 64 : state.max_ports;
+    for (uint32_t port = 1; port <= ports; port++) {
+        uint32_t offset = state.op_offset + 0x400 + (port - 1) * 16;
+        uint32_t portsc = reg_read(offset);
+        if (portsc & 0x00fe0000U)
+            reg_write(offset, (portsc & (1U << 9)) |
+                                  (portsc & 0x00fe0000U));
+        int connected = (portsc & 1U) != 0;
+        if (!connected) {
+            if (state.port_state[port] != XHCI_PORT_EMPTY)
+                xhci_teardown_port(port);
+            state.port_state[port] = XHCI_PORT_EMPTY;
+            state.port_attempts[port] = 0;
+            state.port_slot_busy[port] = 0;
+            continue;
+        }
+        if (state.port_state[port] == XHCI_PORT_CLAIMED_BOT ||
+            state.port_state[port] == XHCI_PORT_CLAIMED_HID)
+            continue;
+        if (state.port_state[port] == XHCI_PORT_EMPTY) {
+            state.port_state[port] = XHCI_PORT_SETTLING;
+            state.port_since_ms[port] = now;
+            continue;
+        }
+        if (state.port_state[port] == XHCI_PORT_IGNORED &&
+            !((state.port_slot_busy[port] & 1) && !state.bot) &&
+            !((state.port_slot_busy[port] & 2) && !state.hid))
+            continue;
+        if (now - state.port_since_ms[port] < 150) continue;
+        int result = enumerate_port(port);
+        if (result == USB_ENUM_CLAIMED) {
+            if (state.port_state[port] == XHCI_PORT_CLAIMED_BOT)
+                usb_hotplug_event("usb-xhci", 1, 0, port,
+                                  state.bot_info.generation,
+                                  state.bot_info.vendor,
+                                  state.bot_info.product);
+            else
+                usb_hotplug_event("usb-xhci", 1, 1, port,
+                                  state.hid_info.generation,
+                                  state.hid_info.vendor,
+                                  state.hid_info.product);
+        } else if (result == USB_ENUM_IGNORED) {
+            state.port_state[port] = XHCI_PORT_IGNORED;
+            state.port_since_ms[port] = now;
+            char message[128];
+            snprintf(message, sizeof(message),
+                     "usb-hotplug: ignoring unsupported or duplicate USB device service=usb-xhci port=%u",
+                     port);
+            jmod_log(message);
+        } else if (result == -ENODEV) {
+            state.port_state[port] = XHCI_PORT_EMPTY;
+            state.port_attempts[port] = 0;
+        } else {
+            state.port_attempts[port]++;
+            state.port_since_ms[port] = now + 850;
+            if (state.port_attempts[port] >= 5) {
+                state.port_state[port] = XHCI_PORT_IGNORED;
+                state.port_slot_busy[port] = 0;
+                char message[128];
+                snprintf(message, sizeof(message),
+                         "usb-hotplug: enumeration failed repeatedly service=usb-xhci port=%u result=%d, waiting for replug",
+                         port, result);
+                jmod_log(message);
+            }
+        }
+    }
 }
 
 static void xhci_shutdown(void *ctx) {
@@ -582,6 +842,7 @@ int jmod_driver_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     memset(&state, 0, sizeof(state));
+    state.watch_port = 0;
     uint32_t command = 0;
     if (jmod_pci_config(0, 0x04, 2, &command) != 0) return 1;
     command |= 0x0007U;
@@ -664,19 +925,21 @@ int jmod_driver_main(int argc, char **argv) {
     op_write(0x04, 0x0000041fU);
     op_write(0x00, 0x05U);
     usleep(20000);
-    for (uint32_t port = 1; port <= state.max_ports; port++) {
+    uint32_t initial_ports = state.max_ports > 64 ? 64 : state.max_ports;
+    for (uint32_t port = 1; port <= initial_ports; port++) {
         if (state.bot && state.hid) break;
         enumerate_port(port);
     }
     struct usb_host_ops ops;
     memset(&ops, 0, sizeof(ops));
     ops.service = "usb-xhci";
-    ops.device = state.bot ? &state.bot->info : &state.empty_device;
+    ops.device = &state.bot_info;
     ops.control = xhci_control;
     ops.bulk = xhci_bulk;
     ops.shutdown = xhci_shutdown;
-    ops.hid_device = state.hid ? &state.hid->hid : &state.empty_hid;
+    ops.hid_device = &state.hid_info;
     ops.hid_control = xhci_hid_control;
     ops.interrupt_in = xhci_interrupt_in;
+    ops.poll = xhci_poll;
     return usb_host_serve(&ops);
 }

@@ -14,4 +14,6 @@ int isgraph(int c);
 int isblank(int c);
 int toupper(int c);
 int tolower(int c);
+int isascii(int c);
+int toascii(int c);
 #endif

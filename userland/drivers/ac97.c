@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/audio.h>
 #include <sys/jmod.h>
 #include <unistd.h>
 
@@ -28,6 +29,9 @@ static int playing;
 static int idle_ticks;
 static int silence_pending;
 static uint64_t bytes_played;
+static uint32_t codec_volume = 80;
+static int codec_muted;
+static uint32_t codec_rate;
 
 static uint8_t nabm_read8(uint32_t offset) {
     uint32_t value = 0;
@@ -81,8 +85,6 @@ static uint32_t codec_init(void) {
     }
     mixer_write(0x00, 0x0000);
     usleep(10000);
-    mixer_write(0x02, 0x0606);
-    mixer_write(0x18, 0x0606);
     uint16_t ext_id = mixer_read(0x28);
     uint32_t rate = 48000;
     if (ext_id & 0x0001U) {
@@ -93,6 +95,42 @@ static uint32_t codec_init(void) {
         if (rate == 0) rate = 48000;
     }
     return rate;
+}
+
+static void codec_apply_volume(void) {
+    uint32_t attenuation = (100U - codec_volume) * 31U / 100U;
+    uint16_t value = (uint16_t)((attenuation << 8) | attenuation);
+    if (codec_muted) value = (uint16_t)(value | 0x8000U);
+    mixer_write(0x02, value);
+    mixer_write(0x18, value);
+}
+static void codec_push_status(void) {
+    char status[160];
+    int length = snprintf(status, sizeof(status),
+                          "ac97 volume=%u mute=%d rate=%u bytes=%llu "
+                          "queued=%u playing=%d master=0x%04x pcm=0x%04x\n",
+                          codec_volume, codec_muted, codec_rate,
+                          (unsigned long long)bytes_played, queued_entries,
+                          playing, mixer_read(0x02), mixer_read(0x18));
+    if (length > 0) jmod_custom_push(status, (size_t)length);
+}
+static int codec_control(const uint8_t *data, uint32_t length) {
+    if (length != sizeof(struct jap_audio_hw_frame)) return 0;
+    struct jap_audio_hw_frame frame;
+    memcpy(&frame, data, sizeof(frame));
+    if (memcmp(frame.magic, JAP_AUDIO_HW_MAGIC, sizeof(frame.magic)) != 0)
+        return 0;
+    if (frame.op == JAP_AUDIO_HW_SET_VOLUME) {
+        codec_volume = frame.value > 100U ? 100U : frame.value;
+        codec_apply_volume();
+    } else if (frame.op == JAP_AUDIO_HW_SET_MUTE) {
+        codec_muted = frame.value ? 1 : 0;
+        codec_apply_volume();
+    } else if (frame.op != JAP_AUDIO_HW_QUERY) {
+        return 1;
+    }
+    codec_push_status();
+    return 1;
 }
 static void playback_reset(void) {
     nabm_write8(0x1b, 0x02);
@@ -191,6 +229,8 @@ int jmod_driver_main(int argc, char **argv) {
     memset(dma, 0, AC97_DMA_SIZE);
     bdl = (struct ac97_bdl_entry *)dma;
     uint32_t rate = codec_init();
+    codec_rate = rate;
+    codec_apply_volume();
     playback_reset();
     struct jmod_register reg;
     memset(&reg, 0, sizeof(reg));
@@ -215,7 +255,10 @@ int jmod_driver_main(int argc, char **argv) {
         update_playback();
         int result = jmod_request_get(&request, 10);
         if (result == 0) {
-            if (request.op == JMOD_REQ_CUSTOM_WRITE)
+            if (request.op == JMOD_REQ_CUSTOM_WRITE &&
+                codec_control(request.data, request.length))
+                request.result = 0;
+            else if (request.op == JMOD_REQ_CUSTOM_WRITE)
                 request.result = write_pcm(request.data, request.length);
             else
                 request.result = -EINVAL;

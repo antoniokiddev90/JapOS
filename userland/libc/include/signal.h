@@ -42,4 +42,37 @@ int kill(pid_t pid, int sig);
 int raise(int sig);
 unsigned int alarm(unsigned int seconds);
 int pause(void);
+#define SIGTTIN 21
+#define SIGTTOU 22
+#define SIGURG 23
+#define SIGXCPU 24
+#define SIGXFSZ 25
+#define SIGVTALRM 26
+#define SIGPROF 27
+#define SIGWINCH 28
+#define SIGIO 29
+#define SIGPWR 30
+#define SIGSYS 31
+#define SIGIOT 6
+#define SIGCLD 17
+#define SIGPOLL 29
+#define SIGSTKFLT 16
+#define NSIG 32
+#define SA_NOCLDSTOP 1
+#define SA_NOCLDWAIT 2
+#define SA_SIGINFO 4
+#define SA_ONSTACK 0x08000000
+#define SA_RESTART 0x10000000
+#define SA_NODEFER 0x40000000
+#define SA_RESETHAND 0x80000000
+int sigemptyset(sigset_t *set);
+int sigfillset(sigset_t *set);
+int sigaddset(sigset_t *set, int signum);
+int sigdelset(sigset_t *set, int signum);
+int sigismember(const sigset_t *set, int signum);
+int sigsuspend(const sigset_t *mask);
+int sigpending(sigset_t *set);
+int killpg(pid_t pgrp, int sig);
+void psignal(int sig, const char *s);
+int siginterrupt(int sig, int flag);
 #endif

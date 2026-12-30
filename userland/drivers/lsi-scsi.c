@@ -109,9 +109,9 @@ static void chip_init(void) {
     reg_write8(LSI_GPREG, 0x00);
     reg_write8(LSI_DMODE, 0x00);
     reg_write8(LSI_DCNTL, 0x00);
-    reg_write8(LSI_DIEN, 0xf5);
-    reg_write8(LSI_SIEN0, 0x8f);
-    reg_write8(LSI_SIEN1, 0x07);
+    reg_write8(LSI_DIEN, 0x00);
+    reg_write8(LSI_SIEN0, 0x00);
+    reg_write8(LSI_SIEN1, 0x00);
     reg_write8(LSI_STIME0, 0x0c);
     reg_write8(LSI_STIME1, 0x00);
     reg_write8(LSI_CTEST7, (uint8_t)(reg_read8(LSI_CTEST7) & ~0x10U));

@@ -21,4 +21,7 @@ int ipc_pair(int fds[2], int flags);
 ssize_t ipc_send(int fd, const void *buf, size_t len, int flags);
 ssize_t ipc_recv(int fd, void *buf, size_t len, int flags);
 ssize_t ipc_recv_from(int fd, void *buf, size_t len, int flags, pid_t *sender_pid);
+ssize_t ipc_send_fd(int fd, const void *buf, size_t len, int flags, int pass_fd);
+ssize_t ipc_recv_fd(int fd, void *buf, size_t len, int flags, int *out_fd,
+                    pid_t *sender_pid);
 #endif

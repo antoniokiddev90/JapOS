@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,10 +21,18 @@
 #define SCROLLBACK 400
 #define LINE_BYTES 512
 #define INPUT_MAX 1024
-#define HISTORY_MAX 64
+#define HISTORY_MAX 128
 #define OUTQ_SIZE 8192
 #define PROMPT "japos$ "
 #define PROMPT_CELLS 7
+#define TAB_H 24
+#define MAX_TABS 6
+#define CLIP_MAX 16384
+#ifdef GUI_EV_DROP
+#define HAVE_GUI_EXTRAS 1
+#else
+#define HAVE_GUI_EXTRAS 0
+#endif
 
 #define COL_BG GUI_RGB(18, 24, 38)
 #define COL_TEXT GUI_RGB(220, 230, 245)
@@ -46,6 +55,50 @@ struct screen_row {
     int prompt_cells;
     int muted;
     int valid;
+    int highlight;
+    int sel_from;
+    int sel_to;
+};
+
+struct session {
+    struct term_line f_lines[SCROLLBACK];
+    int f_line_head;
+    int f_line_count;
+    int f_current_open;
+    int f_cursor_col;
+    int f_saved_col;
+    int f_view_offset;
+    char f_input[INPUT_MAX];
+    int f_input_len;
+    int f_input_cursor;
+    char f_history[HISTORY_MAX][INPUT_MAX];
+    int f_history_count;
+    int f_history_pos;
+    char f_history_saved[INPUT_MAX];
+    pid_t f_shell_pid;
+    int f_shell_in;
+    int f_shell_out;
+    int f_shell_alive;
+    int f_exited_shown;
+    char f_outq[OUTQ_SIZE];
+    int f_outq_head;
+    int f_outq_len;
+    int f_esc_state;
+    char f_csi_params[32];
+    int f_csi_len;
+    unsigned char f_utf8_pending[4];
+    int f_utf8_pending_len;
+    int f_utf8_expected;
+    int unseen;
+    int f_search_active;
+    char f_search_query[128];
+    int f_search_match;
+    int f_sel_active;
+    int f_sel_anchor_line;
+    int f_sel_anchor_cell;
+    int f_sel_end_line;
+    int f_sel_end_cell;
+    int f_selecting;
 };
 
 static gui_t *gui;
@@ -55,44 +108,69 @@ static int win_h;
 static int cols;
 static int rows;
 static int focused = 1;
-static int view_offset;
 
-static struct term_line lines[SCROLLBACK];
-static int line_head;
-static int line_count;
-static int current_open;
-static int cursor_col;
-static int saved_col;
+static struct session sessions[MAX_TABS];
+static int tab_count = 1;
+static int active_tab;
+static int ui_active_tab;
+static int tabs_dirty = 1;
+static int search_dirty;
+static int quit_requested;
+static char status_text[128];
+static long status_until_ms;
+static char local_clip[CLIP_MAX];
 
-static char input[INPUT_MAX];
-static int input_len;
-static int input_cursor;
-static char history[HISTORY_MAX][INPUT_MAX];
-static int history_count;
-static int history_pos = -1;
-static char history_saved[INPUT_MAX];
-
-static pid_t shell_pid = -1;
-static int shell_in = -1;
-static int shell_out = -1;
-static int shell_alive;
-static int exited_shown;
-static char outq[OUTQ_SIZE];
-static int outq_head;
-static int outq_len;
-
-static int esc_state;
-static char csi_params[32];
-static int csi_len;
-static unsigned char utf8_pending[4];
-static int utf8_pending_len;
-static int utf8_expected;
+#define lines (sessions[active_tab].f_lines)
+#define line_head (sessions[active_tab].f_line_head)
+#define line_count (sessions[active_tab].f_line_count)
+#define current_open (sessions[active_tab].f_current_open)
+#define cursor_col (sessions[active_tab].f_cursor_col)
+#define saved_col (sessions[active_tab].f_saved_col)
+#define view_offset (sessions[active_tab].f_view_offset)
+#define input (sessions[active_tab].f_input)
+#define input_len (sessions[active_tab].f_input_len)
+#define input_cursor (sessions[active_tab].f_input_cursor)
+#define history (sessions[active_tab].f_history)
+#define history_count (sessions[active_tab].f_history_count)
+#define history_pos (sessions[active_tab].f_history_pos)
+#define history_saved (sessions[active_tab].f_history_saved)
+#define shell_pid (sessions[active_tab].f_shell_pid)
+#define shell_in (sessions[active_tab].f_shell_in)
+#define shell_out (sessions[active_tab].f_shell_out)
+#define shell_alive (sessions[active_tab].f_shell_alive)
+#define exited_shown (sessions[active_tab].f_exited_shown)
+#define outq (sessions[active_tab].f_outq)
+#define outq_head (sessions[active_tab].f_outq_head)
+#define outq_len (sessions[active_tab].f_outq_len)
+#define esc_state (sessions[active_tab].f_esc_state)
+#define csi_params (sessions[active_tab].f_csi_params)
+#define csi_len (sessions[active_tab].f_csi_len)
+#define utf8_pending (sessions[active_tab].f_utf8_pending)
+#define utf8_pending_len (sessions[active_tab].f_utf8_pending_len)
+#define utf8_expected (sessions[active_tab].f_utf8_expected)
+#define search_active (sessions[active_tab].f_search_active)
+#define search_query (sessions[active_tab].f_search_query)
+#define search_match (sessions[active_tab].f_search_match)
+#define sel_active (sessions[active_tab].f_sel_active)
+#define sel_anchor_line (sessions[active_tab].f_sel_anchor_line)
+#define sel_anchor_cell (sessions[active_tab].f_sel_anchor_cell)
+#define sel_end_line (sessions[active_tab].f_sel_end_line)
+#define sel_end_cell (sessions[active_tab].f_sel_end_cell)
+#define selecting (sessions[active_tab].f_selecting)
 
 static struct screen_row screen_cache[48];
 static int prev_cursor_row = -1;
 static int prev_cursor_col = -1;
 static int prev_scroll_total = -1;
 static int prev_scroll_offset = -1;
+
+static void set_status(const char *text);
+static void switch_tab(int index);
+static void new_tab(void);
+static void close_tab(int index);
+static int start_shell(void);
+static void stop_shell(void);
+static void load_history(void);
 
 static int utf8_lead_len(unsigned char b) {
     if (b < 0x80) return 1;
@@ -527,6 +605,59 @@ static void input_set(const char *text) {
     input[len] = 0;
 }
 
+static int history_path(char *dst, size_t cap) {
+    const char *home = getenv("HOME");
+    int len;
+    if (!home || !home[0]) return -1;
+    len = snprintf(dst, cap, "%s/.term_history", home);
+    return len > 0 && (size_t)len < cap ? 0 : -1;
+}
+
+static void load_history(void) {
+    char path[512];
+    FILE *file;
+    char line[INPUT_MAX];
+    if (history_path(path, sizeof(path)) < 0) return;
+    file = fopen(path, "r");
+    if (!file) return;
+    while (fgets(line, sizeof(line), file)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = 0;
+        if (len == 0) continue;
+        if (history_count > 0 &&
+            strcmp(history[history_count - 1], line) == 0)
+            continue;
+        if (history_count == HISTORY_MAX) {
+            memmove(history[0], history[1],
+                    sizeof(history[0]) * (HISTORY_MAX - 1));
+            history_count--;
+        }
+        strcpy(history[history_count], line);
+        history_count++;
+    }
+    fclose(file);
+}
+
+static void append_history_file(const char *entry) {
+    char path[512];
+    struct stat st;
+    FILE *file;
+    if (history_path(path, sizeof(path)) < 0) return;
+    if (stat(path, &st) == 0 && st.st_size > 65536) {
+        file = fopen(path, "w");
+        if (!file) return;
+        for (int i = 0; i < history_count; i++)
+            fprintf(file, "%s\n", history[i]);
+        fclose(file);
+        return;
+    }
+    file = fopen(path, "a");
+    if (!file) return;
+    fprintf(file, "%s\n", entry);
+    fclose(file);
+}
+
 static void history_add(void) {
     if (input_len == 0) return;
     if (history_count > 0 &&
@@ -539,6 +670,7 @@ static void history_add(void) {
     }
     strcpy(history[history_count], input);
     history_count++;
+    append_history_file(input);
 }
 
 static void history_move(int dir) {
@@ -599,6 +731,10 @@ static int start_shell(void) {
         close(out_pipe[1]);
         int gfd = gui_fd(gui);
         if (gfd > 2) close(gfd);
+        for (int i = 0; i < MAX_TABS; i++) {
+            if (sessions[i].f_shell_in > 2) close(sessions[i].f_shell_in);
+            if (sessions[i].f_shell_out > 2) close(sessions[i].f_shell_out);
+        }
         char *argv[2];
         argv[0] = "shell";
         argv[1] = NULL;
@@ -681,6 +817,13 @@ static void shell_exited(int status, int have_status) {
         push_muted(text);
         exited_shown = 1;
         view_offset = 0;
+        tabs_dirty = 1;
+        if (active_tab != ui_active_tab) {
+            sessions[active_tab].unseen = 1;
+#if HAVE_GUI_EXTRAS
+            gui_notify(gui, "Terminal", text, GUI_NOTIFY_NORMAL);
+#endif
+        }
     }
 }
 
@@ -817,8 +960,469 @@ static void scroll_view(int delta) {
     if (view_offset < 0) view_offset = 0;
 }
 
+
+static long now_ms(void);
+
+static void set_status(const char *text) {
+    size_t i = 0;
+    while (text[i] && i + 1 < sizeof(status_text)) {
+        status_text[i] = text[i];
+        i++;
+    }
+    status_text[i] = 0;
+    status_until_ms = now_ms() + 4000;
+    tabs_dirty = 1;
+}
+
+static void invalidate_screen(void) {
+    for (int i = 0; i < 48; i++) screen_cache[i].valid = 0;
+    prev_cursor_row = -1;
+    prev_cursor_col = -1;
+    prev_scroll_total = -1;
+    prev_scroll_offset = -1;
+    tabs_dirty = 1;
+    search_dirty = 1;
+}
+
+static void init_session(int index) {
+    memset(&sessions[index], 0, sizeof(sessions[index]));
+    sessions[index].f_history_pos = -1;
+    sessions[index].f_shell_pid = -1;
+    sessions[index].f_shell_in = -1;
+    sessions[index].f_shell_out = -1;
+    sessions[index].f_search_match = -1;
+    sessions[index].f_sel_anchor_line = -1;
+    sessions[index].f_sel_end_line = -1;
+}
+
+static void switch_tab(int index) {
+    if (index < 0 || index >= tab_count) return;
+    active_tab = index;
+    ui_active_tab = index;
+    sessions[index].unseen = 0;
+    invalidate_screen();
+    gui_clear(gui, win, COL_BG);
+}
+
+static void new_tab(void) {
+    int index;
+    if (tab_count >= MAX_TABS) {
+        set_status("Tab limit reached (6). Close a tab first.");
+        return;
+    }
+    index = tab_count;
+    init_session(index);
+    tab_count++;
+    active_tab = index;
+    load_history();
+    push_muted("JapOS Terminal - new tab, /bin/shell over pipes (no pty)");
+    if (start_shell() < 0) {
+        char text[160];
+        snprintf(text, sizeof(text),
+                 "[cannot start /bin/shell: %s - press Enter to retry]",
+                 strerror(errno));
+        shell_alive = 0;
+        exited_shown = 1;
+        push_muted(text);
+    }
+    switch_tab(index);
+    set_status("New tab. Ctrl+N/Ctrl+P switch tabs.");
+}
+
+static void close_tab(int index) {
+    int next_active;
+    if (index < 0 || index >= tab_count) return;
+    active_tab = index;
+    stop_shell();
+    for (int i = index; i + 1 < tab_count; i++)
+        sessions[i] = sessions[i + 1];
+    tab_count--;
+    if (tab_count == 0) {
+        quit_requested = 1;
+        return;
+    }
+    next_active = ui_active_tab;
+    if (index < ui_active_tab) next_active--;
+    if (next_active >= tab_count) next_active = tab_count - 1;
+    if (next_active < 0) next_active = 0;
+    switch_tab(next_active);
+    set_status("Tab closed.");
+}
+
+static int input_row_count_fwd(void) {
+    if (!shell_alive) return 0;
+    return (PROMPT_CELLS + input_cells()) / cols + 1;
+}
+
+static int view_start_line(void) {
+    int total = line_count + input_row_count_fwd();
+    int start = total - rows - view_offset;
+    return start < 0 ? 0 : start;
+}
+
+static int contains_ci(const char *text, int len, const char *needle) {
+    int nlen = (int)strlen(needle);
+    if (nlen == 0) return 1;
+    for (int i = 0; i + nlen <= len; i++) {
+        int j = 0;
+        while (j < nlen) {
+            char a = text[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int count_matches(void) {
+    int total = 0;
+    if (!search_query[0]) return 0;
+    for (int i = 0; i < line_count; i++) {
+        struct term_line *line = line_at(i);
+        if (contains_ci(line->text, line->len, search_query)) total++;
+    }
+    return total;
+}
+
+static void find_in_scrollback(int dir) {
+    int start;
+    if (!search_query[0] || line_count == 0) {
+        search_match = -1;
+        search_dirty = 1;
+        return;
+    }
+    start = search_match;
+    for (int step = 1; step <= line_count; step++) {
+        int idx = start + dir * step;
+        idx %= line_count;
+        if (idx < 0) idx += line_count;
+        struct term_line *line = line_at(idx);
+        if (contains_ci(line->text, line->len, search_query)) {
+            int total = line_count + input_row_count_fwd();
+            search_match = idx;
+            view_offset = total - rows - idx;
+            if (view_offset < 0) view_offset = 0;
+            invalidate_screen();
+            return;
+        }
+    }
+    search_match = -1;
+    set_status("No match in scrollback.");
+    search_dirty = 1;
+}
+
+static void insert_text_into_input(const char *text, int quote_paths) {
+    int inserted = 0;
+    const char *p = text;
+    if (!shell_alive) {
+        set_status("Shell is not running in this tab.");
+        return;
+    }
+    view_offset = 0;
+    if (quote_paths) {
+        while (*p) {
+            const char *end = strchr(p, '\n');
+            int len = end ? (int)(end - p) : (int)strlen(p);
+            while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' '))
+                len--;
+            if (len > 0) {
+                if (inserted) input_insert_cp(' ');
+                input_insert_cp('\'');
+                for (int i = 0; i < len; i++) {
+                    if (p[i] == '\'') {
+                        const char *esc = "'\\''";
+                        for (int j = 0; esc[j]; j++)
+                            input_insert_cp((unsigned char)esc[j]);
+                    } else {
+                        input_insert_cp((unsigned char)p[i]);
+                    }
+                }
+                input_insert_cp('\'');
+                inserted = 1;
+            }
+            if (!end) break;
+            p = end + 1;
+        }
+        return;
+    }
+    while (*p) {
+        unsigned char b = (unsigned char)*p;
+        if (b == '\n' || b == '\r' || b == '\t') {
+            input_insert_cp(' ');
+            p++;
+        } else if (b < 0x20 || b == 0x7f) {
+            p++;
+        } else if (b < 0x80) {
+            input_insert_cp(b);
+            p++;
+        } else {
+            int n = seq_len_at(p, (int)strlen(p), 0);
+            int cp = '?';
+            if (n > 1 && utf8_decode((const unsigned char *)p, n, &cp))
+                input_insert_cp(cp);
+            else
+                input_insert_cp('?');
+            p += n;
+        }
+    }
+}
+
+static int text_is_path_list(const char *text) {
+    const char *p = text;
+    int any = 0;
+    if (!text[0]) return 0;
+    while (*p) {
+        const char *end = strchr(p, '\n');
+        int len = end ? (int)(end - p) : (int)strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' '))
+            len--;
+        if (len == 0 || p[0] != '/') return 0;
+        any = 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return any;
+}
+
+static void paste_clipboard(void) {
+#if HAVE_GUI_EXTRAS
+    char *got = gui_clipboard_get_files(gui);
+    if (got && got[0] && text_is_path_list(got)) {
+        insert_text_into_input(got, 1);
+        free(got);
+        set_status("Pasted file path(s).");
+        return;
+    }
+    free(got);
+    got = gui_clipboard_get_text(gui);
+    if (got && got[0]) {
+        insert_text_into_input(got, text_is_path_list(got));
+        free(got);
+        set_status("Pasted. Newlines became spaces.");
+        return;
+    }
+    free(got);
+#endif
+    if (local_clip[0]) {
+        insert_text_into_input(local_clip, text_is_path_list(local_clip));
+        set_status("Pasted. Newlines became spaces.");
+        return;
+    }
+    set_status("Clipboard is empty.");
+}
+
+static void selection_range(int *first_line, int *first_cell,
+                            int *last_line, int *last_cell) {
+    *first_line = sel_anchor_line;
+    *first_cell = sel_anchor_cell;
+    *last_line = sel_end_line;
+    *last_cell = sel_end_cell;
+    if (*last_line < *first_line ||
+        (*last_line == *first_line && *last_cell < *first_cell)) {
+        int tl = *first_line;
+        int tc = *first_cell;
+        *first_line = *last_line;
+        *first_cell = *last_cell;
+        *last_line = tl;
+        *last_cell = tc;
+    }
+}
+
+static void copy_selection(void) {
+    int first_line, first_cell, last_line, last_cell;
+    int pos = 0;
+    if (!sel_active) return;
+    selection_range(&first_line, &first_cell, &last_line, &last_cell);
+    for (int idx = first_line; idx <= last_line && idx < line_count; idx++) {
+        struct term_line *line = line_at(idx);
+        int cells = cell_count(line->text, line->len);
+        int from = idx == first_line ? first_cell : 0;
+        int to = idx == last_line ? last_cell : cells;
+        int from_off;
+        int to_off;
+        if (from < 0) from = 0;
+        if (to > cells) to = cells;
+        if (to < from) to = from;
+        from_off = cell_offset(line->text, line->len, from);
+        to_off = cell_offset(line->text, line->len, to);
+        while (to_off > from_off && line->text[to_off - 1] == ' ') to_off--;
+        if (pos > 0 && pos + 1 < CLIP_MAX) local_clip[pos++] = '\n';
+        for (int i = from_off; i < to_off && pos + 1 < CLIP_MAX; i++)
+            local_clip[pos++] = line->text[i];
+    }
+    local_clip[pos] = 0;
+    if (pos == 0) return;
+#if HAVE_GUI_EXTRAS
+    gui_clipboard_set_text(gui, local_clip);
+#endif
+    {
+        char text[96];
+        snprintf(text, sizeof(text), "Copied %d chars to clipboard.", pos);
+        set_status(text);
+    }
+}
+
+static int tab_width(void) {
+    int avail = win_w - 96;
+    int w = tab_count > 0 ? avail / tab_count : 88;
+    if (w > 88) w = 88;
+    if (w < 56) w = 56;
+    return w;
+}
+
+static void handle_mouse(struct gui_event *event) {
+    if (event->wheel != 0) {
+        scroll_view(event->wheel * 3);
+        return;
+    }
+    if (event->y < TAB_H) {
+        if (event->kind != GUI_MOUSE_DOWN) return;
+        if (!(event->buttons & GUI_MOUSE_LEFT)) return;
+        {
+            int w = tab_width();
+            int plus_x = 6 + tab_count * (w + 4);
+            if (event->x >= plus_x && event->x < plus_x + 32) {
+                new_tab();
+                return;
+            }
+            for (int i = 0; i < tab_count; i++) {
+                int x = 6 + i * (w + 4);
+                if (event->x >= x && event->x < x + w) {
+                    if (tab_count > 1 && event->x >= x + w - 18)
+                        close_tab(i);
+                    else
+                        switch_tab(i);
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    {
+        int row = (event->y - TAB_H - PAD_Y) / CELL_H;
+        int cell = (event->x - PAD_X) / CELL_W;
+        int logical;
+        if (row < 0) row = 0;
+        if (row >= rows) row = rows - 1;
+        if (cell < 0) cell = 0;
+        if (cell > cols) cell = cols;
+        logical = view_start_line() + row;
+        if (event->kind == GUI_MOUSE_DOWN && logical >= line_count) return;
+        if (logical >= line_count) logical = line_count - 1;
+        if (logical < 0) return;
+        if (event->kind == GUI_MOUSE_DOWN &&
+            (event->buttons & GUI_MOUSE_LEFT)) {
+            sel_anchor_line = logical;
+            sel_anchor_cell = cell;
+            sel_end_line = logical;
+            sel_end_cell = cell;
+            sel_active = 1;
+            selecting = 1;
+            invalidate_screen();
+        } else if (event->kind == GUI_MOUSE_MOVE && selecting &&
+                   (event->buttons & GUI_MOUSE_LEFT)) {
+            sel_end_line = logical;
+            sel_end_cell = cell;
+            invalidate_screen();
+        } else if (event->kind == GUI_MOUSE_UP && selecting) {
+            sel_end_line = logical;
+            sel_end_cell = cell;
+            selecting = 0;
+            if (sel_anchor_line == sel_end_line &&
+                sel_anchor_cell == sel_end_cell) {
+                sel_active = 0;
+            } else {
+                copy_selection();
+            }
+            invalidate_screen();
+        }
+    }
+}
+
+static void search_key(struct gui_event *event) {
+    int key = event->key;
+    size_t len = strlen(search_query);
+    if (key == GUI_KEY_ESCAPE) {
+        search_active = 0;
+        search_match = -1;
+        view_offset = 0;
+        gui_clear(gui, win, COL_BG);
+        invalidate_screen();
+    } else if (key == GUI_KEY_ENTER || key == 6 ||
+               key == GUI_KEY_DOWN) {
+        find_in_scrollback(1);
+    } else if (key == GUI_KEY_UP) {
+        find_in_scrollback(-1);
+    } else if (key == GUI_KEY_BACKSPACE) {
+        if (len > 0) {
+            len--;
+            while (len > 0 && (search_query[len] & 0xc0) == 0x80) len--;
+            search_query[len] = 0;
+            search_match = -1;
+            search_dirty = 1;
+            invalidate_screen();
+        }
+    } else if (event->kind == 1 && key >= 32 && key != 127 &&
+               len + 4 < sizeof(search_query)) {
+        if (key < 0x80) {
+            search_query[len] = (char)key;
+            search_query[len + 1] = 0;
+        } else if (key < 0x800) {
+            search_query[len] = (char)(0xc0 | (key >> 6));
+            search_query[len + 1] = (char)(0x80 | (key & 0x3f));
+            search_query[len + 2] = 0;
+        } else if (key < 0x10000) {
+            search_query[len] = (char)(0xe0 | (key >> 12));
+            search_query[len + 1] = (char)(0x80 | ((key >> 6) & 0x3f));
+            search_query[len + 2] = (char)(0x80 | (key & 0x3f));
+            search_query[len + 3] = 0;
+        } else {
+            search_query[len] = (char)(0xf0 | (key >> 18));
+            search_query[len + 1] = (char)(0x80 | ((key >> 12) & 0x3f));
+            search_query[len + 2] = (char)(0x80 | ((key >> 6) & 0x3f));
+            search_query[len + 3] = (char)(0x80 | (key & 0x3f));
+            search_query[len + 4] = 0;
+        }
+        search_match = -1;
+        search_dirty = 1;
+        invalidate_screen();
+    }
+}
+
+
 static void handle_key(struct gui_event *event) {
     int key = event->key;
+    if (search_active) {
+        search_key(event);
+        return;
+    }
+    if (key == 20) {
+        new_tab();
+        return;
+    }
+    if (key == 14) {
+        switch_tab((ui_active_tab + 1) % tab_count);
+        return;
+    }
+    if (key == 16) {
+        switch_tab((ui_active_tab + tab_count - 1) % tab_count);
+        return;
+    }
+    if (key == 6) {
+        search_active = 1;
+        search_match = -1;
+        search_dirty = 1;
+        invalidate_screen();
+        return;
+    }
+    if (key == 22) {
+        paste_clipboard();
+        return;
+    }
     if (key == GUI_KEY_PAGE_UP) {
         scroll_view(rows - 1 > 0 ? rows - 1 : 1);
         return;
@@ -988,15 +1592,41 @@ static void render(void) {
             desired.text[desired.len] = 0;
             desired.prompt_cells = segment == 0 ? PROMPT_CELLS : 0;
         }
+        desired.highlight =
+            search_active && logical == search_match && logical < line_count;
+        desired.sel_from = 0;
+        desired.sel_to = 0;
+        if (sel_active && logical < line_count) {
+            int first_line, first_cell, last_line, last_cell;
+            selection_range(&first_line, &first_cell, &last_line,
+                            &last_cell);
+            if (logical >= first_line && logical <= last_line) {
+                desired.sel_from = logical == first_line ? first_cell : 0;
+                desired.sel_to =
+                    logical == last_line
+                        ? last_cell
+                        : cell_count(desired.text, desired.len);
+            }
+        }
         struct screen_row *cached = &screen_cache[r];
         if (cached->valid && cached->len == desired.len &&
             cached->prompt_cells == desired.prompt_cells &&
             cached->muted == desired.muted &&
+            cached->highlight == desired.highlight &&
+            cached->sel_from == desired.sel_from &&
+            cached->sel_to == desired.sel_to &&
             memcmp(cached->text, desired.text, (size_t)desired.len) == 0) {
             continue;
         }
-        int y = PAD_Y + r * CELL_H;
+        int y = TAB_H + PAD_Y + r * CELL_H;
         gui_fill_rect(gui, win, 0, y, win_w - 8, CELL_H, COL_BG);
+        if (desired.highlight)
+            gui_fill_rect(gui, win, 0, y, win_w - 8, CELL_H,
+                          GUI_RGB(96, 74, 24));
+        if (desired.sel_to > desired.sel_from)
+            gui_fill_rect(gui, win, PAD_X + desired.sel_from * CELL_W, y,
+                          (desired.sel_to - desired.sel_from) * CELL_W,
+                          CELL_H, GUI_RGB(47, 90, 160));
         if (desired.len > 0) {
             int prompt_bytes = cell_offset(desired.text, desired.len,
                                            desired.prompt_cells);
@@ -1018,7 +1648,7 @@ static void render(void) {
 
     if (cursor_row >= 0 && cursor_row_redrawn) {
         int x = PAD_X + cursor_cell * CELL_W;
-        int y = PAD_Y + cursor_row * CELL_H;
+        int y = TAB_H + PAD_Y + cursor_row * CELL_H;
         gui_fill_rect(gui, win, x, y, CELL_W, CELL_H, COL_CURSOR);
         if (input_cursor < input_len) {
             int n = seq_len_at(input, input_len, input_cursor);
@@ -1032,15 +1662,17 @@ static void render(void) {
 
     if (total != prev_scroll_total || view_offset != prev_scroll_offset) {
         int track_h = rows * CELL_H;
-        gui_fill_rect(gui, win, win_w - 6, PAD_Y, 4, track_h, COL_BG);
+        gui_fill_rect(gui, win, win_w - 6, TAB_H + PAD_Y, 4, track_h,
+                      COL_BG);
         if (total > rows) {
             int thumb_h = track_h * rows / total;
             if (thumb_h < 16) thumb_h = 16;
             int travel = track_h - thumb_h;
-            int thumb_y = PAD_Y;
+            int thumb_y = TAB_H + PAD_Y;
             if (max_offset > 0)
                 thumb_y += travel * (max_offset - view_offset) / max_offset;
-            gui_fill_rect(gui, win, win_w - 6, PAD_Y, 4, track_h, COL_TRACK);
+            gui_fill_rect(gui, win, win_w - 6, TAB_H + PAD_Y, 4, track_h,
+                          COL_TRACK);
             gui_fill_rect(gui, win, win_w - 6, thumb_y, 4, thumb_h,
                           COL_THUMB);
         }
@@ -1049,6 +1681,51 @@ static void render(void) {
         drew = 1;
     }
 
+    if (tabs_dirty || (status_text[0] && now_ms() > status_until_ms)) {
+        int w = tab_width();
+        gui_fill_rect(gui, win, 0, 0, win_w, TAB_H, GUI_RGB(24, 34, 54));
+        for (int i = 0; i < tab_count; i++) {
+            int x = 6 + i * (w + 4);
+            char label[32];
+            gui_round_rect(gui, win, x, 3, w, TAB_H - 6, 5,
+                           i == ui_active_tab ? GUI_RGB(47, 90, 160)
+                                              : GUI_RGB(36, 48, 70),
+                           COL_TRACK);
+            snprintf(label, sizeof(label), "%d%s%s", i + 1,
+                     sessions[i].f_shell_alive ? "" : " exited",
+                     sessions[i].unseen ? " *" : "");
+            gui_text(gui, win, x + 8, 7, 1, COL_TEXT, label);
+            if (tab_count > 1)
+                gui_text(gui, win, x + w - 14, 7, 1, COL_MUTED, "x");
+        }
+        {
+            int plus_x = 6 + tab_count * (w + 4);
+            gui_round_rect(gui, win, plus_x, 3, 32, TAB_H - 6, 5,
+                           GUI_RGB(36, 48, 70), COL_TRACK);
+            gui_text(gui, win, plus_x + 12, 7, 1, COL_TEXT, "+");
+            if (status_text[0] && now_ms() <= status_until_ms) {
+                gui_text(gui, win, plus_x + 40, 7, 1, COL_MUTED,
+                         status_text);
+            } else {
+                status_text[0] = 0;
+                gui_text(gui, win, plus_x + 40, 7, 1, COL_MUTED,
+                         "Ctrl+T tab  Ctrl+F find  drag to copy");
+            }
+        }
+        tabs_dirty = 0;
+        drew = 1;
+    }
+    if (search_active && search_dirty) {
+        char bar[220];
+        int y = win_h - 26;
+        gui_fill_rect(gui, win, 0, y, win_w, 26, GUI_RGB(24, 34, 54));
+        snprintf(bar, sizeof(bar),
+                 "Find: %s_   %d match(es)  Enter next  Up prev  Esc close",
+                 search_query, count_matches());
+        gui_text(gui, win, PAD_X, y + 5, 1, COL_TEXT, bar);
+        search_dirty = 0;
+        drew = 1;
+    }
     if (drew) gui_present(gui, win);
 }
 
@@ -1069,14 +1746,18 @@ int main(void) {
     win_h = WIN_H;
     gui_window_size(gui, win, &win_w, &win_h);
     cols = (win_w - PAD_X - 8) / CELL_W;
-    rows = (win_h - PAD_Y * 2) / CELL_H;
+    rows = (win_h - TAB_H - PAD_Y * 2) / CELL_H;
     if (cols < 10) cols = 10;
     if (rows < 3) rows = 3;
     if (rows > 48) rows = 48;
+    init_session(0);
     gui_clear(gui, win, COL_BG);
     gui_present(gui, win);
 
+    load_history();
     push_muted("JapOS Terminal - /bin/shell over pipes (no pty)");
+    push_muted("Ctrl+T new tab, Ctrl+N/Ctrl+P switch, Ctrl+F find, "
+               "Ctrl+V paste, drag text to copy");
     push_muted("Ctrl+C interrupts, Ctrl+D ends input, "
                "PageUp/PageDown or wheel scrolls");
     if (start_shell() < 0) {
@@ -1092,22 +1773,26 @@ int main(void) {
 
     int done = 0;
     int exit_code = 0;
-    while (!done) {
-        struct pollfd fds[2];
+    while (!done && !quit_requested) {
+        struct pollfd fds[1 + MAX_TABS];
+        int fd_session[1 + MAX_TABS];
         int nfds = 0;
         int gui_index = nfds;
         fds[nfds].fd = gui_fd(gui);
         fds[nfds].events = POLLIN;
         fds[nfds].revents = 0;
+        fd_session[nfds] = -1;
         nfds++;
-        int shell_index = -1;
-        if (shell_out >= 0) {
-            shell_index = nfds;
-            fds[nfds].fd = shell_out;
+        for (int i = 0; i < tab_count; i++) {
+            if (sessions[i].f_shell_out < 0) continue;
+            fds[nfds].fd = sessions[i].f_shell_out;
             fds[nfds].events = POLLIN;
             fds[nfds].revents = 0;
+            fd_session[nfds] = i;
             nfds++;
         }
+        active_tab = ui_active_tab;
+        int tabs_before = tab_count;
         int ready = poll(fds, (nfds_t)nfds,
                          shell_alive && focused ? 50 : 250);
         if (ready < 0 && errno != EINTR) {
@@ -1124,43 +1809,79 @@ int main(void) {
                     break;
                 }
                 if (result == 0) break;
+                active_tab = ui_active_tab;
                 if (event.type == GUI_EV_CLOSE) {
                     done = 1;
                 } else if (event.type == GUI_EV_KEY) {
                     handle_key(&event);
                 } else if (event.type == GUI_EV_MOUSE) {
-                    if (event.wheel != 0) scroll_view(event.wheel * 3);
+                    handle_mouse(&event);
                 } else if (event.type == GUI_EV_FOCUS) {
                     focused = event.kind ? 1 : 0;
                 }
+#if HAVE_GUI_EXTRAS
+                else if (event.type == GUI_EV_DROP) {
+                    if (event.drop_data && event.drop_size > 0) {
+                        if (event.drop_format == GUI_CLIPBOARD_FILES)
+                            insert_text_into_input(event.drop_data, 1);
+                        else
+                            insert_text_into_input(
+                                event.drop_data,
+                                text_is_path_list(event.drop_data));
+                        set_status("Dropped into input. Press Enter to run.");
+                    }
+                } else if (event.type == GUI_EV_DRAG_DONE) {
+                    set_status("Drag finished.");
+                }
+#endif
+                if (quit_requested) break;
             }
         }
-        if (done) break;
-        if (ready > 0 && shell_index >= 0 &&
-            (fds[shell_index].revents & (POLLIN | POLLHUP | POLLERR))) {
-            int budget = 65536;
-            while (budget > 0 && shell_out >= 0) {
-                unsigned char buffer[8192];
-                ssize_t got = read(shell_out, buffer, sizeof(buffer));
-                if (got > 0) {
-                    feed_output(buffer, (int)got);
-                    budget -= (int)got;
-                    if (got < (ssize_t)sizeof(buffer)) break;
+        if (done || quit_requested) break;
+        if (ready > 0 && tab_count == tabs_before) {
+            for (int f = 1; f < nfds; f++) {
+                int index = fd_session[f];
+                if (index < 0 || index >= tab_count) continue;
+                if (!(fds[f].revents & (POLLIN | POLLHUP | POLLERR)))
                     continue;
+                active_tab = index;
+                int budget = 65536;
+                while (budget > 0 && shell_out >= 0) {
+                    unsigned char buffer[8192];
+                    ssize_t got = read(shell_out, buffer, sizeof(buffer));
+                    if (got > 0) {
+                        feed_output(buffer, (int)got);
+                        if (index != ui_active_tab) {
+                            sessions[index].unseen = 1;
+                            tabs_dirty = 1;
+                        }
+                        budget -= (int)got;
+                        if (got < (ssize_t)sizeof(buffer)) break;
+                        continue;
+                    }
+                    if (got == 0) {
+                        reap_shell();
+                        if (shell_alive) shell_exited(0, 0);
+                    }
+                    break;
                 }
-                if (got == 0) {
-                    reap_shell();
-                    if (shell_alive) shell_exited(0, 0);
-                }
-                break;
             }
         }
-        reap_shell();
-        flush_outq();
+        for (int i = 0; i < tab_count; i++) {
+            active_tab = i;
+            reap_shell();
+            flush_outq();
+        }
+        active_tab = ui_active_tab;
         render();
     }
 
-    stop_shell();
+
+
+    for (int i = 0; i < tab_count; i++) {
+        active_tab = i;
+        stop_shell();
+    }
     gui_destroy_window(gui, win);
     gui_disconnect(gui);
     return exit_code;

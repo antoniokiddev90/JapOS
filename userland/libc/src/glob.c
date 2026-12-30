@@ -76,6 +76,11 @@ struct glob_state {
     int flags;
     int (*errfunc)(const char *path, int error);
 };
+static int glob_stat(struct glob_state *state, const char *path, struct stat *st) {
+    if ((state->flags & GLOB_ALTDIRFUNC) && state->result->gl_stat)
+        return state->result->gl_stat(path, st);
+    return stat(path, st);
+}
 static int glob_push(struct glob_state *state, const char *path) {
     glob_t *result = state->result;
     if (result->gl_pathc + 2 > state->capacity) {
@@ -110,22 +115,25 @@ static int glob_component(struct glob_state *state, const char *dir, const char 
         int result;
         if (rest) {
             struct stat st;
-            result = stat(path, &st) == 0 && S_ISDIR(st.st_mode) ? glob_walk(state, path, rest) : 0;
+            result = glob_stat(state, path, &st) == 0 && S_ISDIR(st.st_mode) ? glob_walk(state, path, rest) : 0;
         } else {
             struct stat st;
-            result = stat(path, &st) == 0 ? glob_push(state, path) : 0;
+            result = glob_stat(state, path, &st) == 0 ? glob_push(state, path) : 0;
         }
         free(path);
         return result;
     }
-    DIR *handle = opendir(dir[0] ? dir : ".");
+    int use_alt = (state->flags & GLOB_ALTDIRFUNC) && state->result->gl_opendir;
+    void *handle = use_alt ? state->result->gl_opendir(dir[0] ? dir : ".")
+                           : (void *)opendir(dir[0] ? dir : ".");
     if (!handle) {
         if (state->errfunc && state->errfunc(dir[0] ? dir : ".", errno)) return -2;
         return state->flags & GLOB_ERR ? -2 : 0;
     }
     struct dirent *entry;
     int result = 0;
-    while ((entry = readdir(handle)) != NULL) {
+    while ((entry = use_alt ? state->result->gl_readdir(handle)
+                            : readdir((DIR *)handle)) != NULL) {
         if (entry->d_name[0] == '.' && component[0] != '.') continue;
         if (!match_here(component, entry->d_name)) continue;
         char *path = dir[0] ? join_path(dir, entry->d_name) : strdup(entry->d_name);
@@ -135,14 +143,15 @@ static int glob_component(struct glob_state *state, const char *dir, const char 
         }
         if (rest) {
             struct stat st;
-            if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) result = glob_walk(state, path, rest);
+            if (glob_stat(state, path, &st) == 0 && S_ISDIR(st.st_mode)) result = glob_walk(state, path, rest);
         } else {
             result = glob_push(state, path);
         }
         free(path);
         if (result) break;
     }
-    closedir(handle);
+    if (use_alt) state->result->gl_closedir(handle);
+    else closedir((DIR *)handle);
     return result;
 }
 static int glob_walk(struct glob_state *state, const char *dir, const char *pattern) {

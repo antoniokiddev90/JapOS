@@ -194,6 +194,7 @@ static int setup_queue(void) {
     desc_table = (struct vring_desc *)queue_memory;
     avail_ring = (volatile uint16_t *)(queue_memory + avail_offset);
     used_ring = (volatile uint16_t *)(queue_memory + used_offset);
+    avail_ring[0] = 1;
     avail_idx = 0;
     last_used_idx = 0;
     if (modern) {

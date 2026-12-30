@@ -43,6 +43,9 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 int scanf(const char *fmt, ...);
 int fscanf(FILE *stream, const char *fmt, ...);
 int sscanf(const char *str, const char *fmt, ...);
+int vfscanf(FILE *stream, const char *fmt, va_list ap);
+int vscanf(const char *fmt, va_list ap);
+int vsscanf(const char *str, const char *fmt, va_list ap);
 FILE *fopen(const char *path, const char *mode);
 FILE *open_memstream(char **ptr, size_t *size);
 int fclose(FILE *stream);
@@ -85,4 +88,19 @@ int fseeko(FILE *stream, off_t offset, int whence);
 off_t ftello(FILE *stream);
 int rename(const char *oldpath, const char *newpath);
 void perror(const char *s);
+#define FOPEN_MAX 64
+#define P_tmpdir "/tmp"
+ssize_t getline(char **lineptr, size_t *n, FILE *stream);
+ssize_t getdelim(char **lineptr, size_t *n, int delim, FILE *stream);
+int asprintf(char **strp, const char *fmt, ...);
+int vasprintf(char **strp, const char *fmt, va_list ap);
+int dprintf(int fd, const char *fmt, ...);
+int vdprintf(int fd, const char *fmt, va_list ap);
+void setlinebuf(FILE *stream);
+int putchar_unlocked(int c);
+int fputs_unlocked(const char *s, FILE *stream);
+size_t fwrite_unlocked(const void *ptr, size_t size, size_t count, FILE *stream);
+size_t fread_unlocked(void *ptr, size_t size, size_t count, FILE *stream);
+int fflush_unlocked(FILE *stream);
+void setbuffer(FILE *stream, char *buf, size_t size);
 #endif

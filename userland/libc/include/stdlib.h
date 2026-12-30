@@ -46,4 +46,20 @@ void srand(unsigned int seed);
 int system(const char *command);
 int mkstemp(char *tmpl);
 char *mkdtemp(char *tmpl);
+char *realpath(const char *path, char *resolved);
+int posix_memalign(void **memptr, size_t alignment, size_t size);
+void *aligned_alloc(size_t alignment, size_t size);
+void *reallocarray(void *ptr, size_t count, size_t size);
+int getentropy(void *buffer, size_t length);
+unsigned int arc4random(void);
+void arc4random_buf(void *buffer, size_t length);
+unsigned int arc4random_uniform(unsigned int upper);
+int grantpt(int fd);
+int unlockpt(int fd);
+char *ptsname(int fd);
+int posix_openpt(int flags);
+int getloadavg(double loadavg[], int nelem);
+#ifndef alloca
+#define alloca(size) __builtin_alloca(size)
+#endif
 #endif
