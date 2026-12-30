@@ -398,7 +398,7 @@ static void view_overview(int top, int height, int col, int width) {
     find_kv_str(cpu, "model name\t:", model, sizeof(model));
     if (!model[0]) snprintf(model, sizeof(model), "x86_64 Virtual CPU");
 
-    put_at(row++, col, C_BGREEN, C_BLACK, "Kernel      : %s", "JapOS 1.0 x86_64");
+    put_at(row++, col, C_BGREEN, C_BLACK, "Kernel      : %s", "JapOS 1.5 x86_64");
     if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "CPU         : %s", model);
     if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "Processes   : %d", stats.procs);
     if (row < top + height) put_at(row++, col, C_WHITE, C_BLACK, "Uptime      : %s", stats.uptime);
@@ -521,7 +521,7 @@ static void draw_view(int view, int top, int height, int col, int width, int hel
     case VIEW_FILESYSTEMS: view_filesystems(top, height, col, width); break;
     case VIEW_HELP:       view_help(top, height, col, width, help_offset); break;
     default:
-        put_at(top, col, C_BGREEN, C_BLACK, "Welcome to JapOS");
+        put_at(top, col, C_BGREEN, C_BLACK, "Welcome to JapOS 1.5");
         put_at(top + 2, col, C_WHITE, C_BLACK, "Select an item on the left and press Enter.");
         break;
     }

@@ -1344,8 +1344,18 @@ static int install_entry(struct index_entry *index, int force) {
     snprintf(cache_path, sizeof(cache_path), "%s/%s", CACHE_DIR, index->file);
     char url[1536];
     snprintf(url, sizeof(url), "%spackages/%s", cfg.repository, index->file);
-    printf("Downloading %s %s from %s\n", index->name, index->version, cfg.repository);
-    int download_result = download(url, cache_path, MAX_PACKAGE_SIZE);
+    char cached_digest[65];
+    long long cached_size = 0;
+    int cache_valid = sha256_file(cache_path, cached_digest, &cached_size) == 0 &&
+                      cached_size == index->size &&
+                      strcmp(cached_digest, index->sha256) == 0;
+    int download_result = 0;
+    if (cache_valid) {
+        printf("Using cached %s %s (SHA-256 verified)\n", index->name, index->version);
+    } else {
+        printf("Downloading %s %s from %s\n", index->name, index->version, cfg.repository);
+        download_result = download(url, cache_path, MAX_PACKAGE_SIZE);
+    }
     if (download_result == -2) {
         long long encoded_max = (index->size / 3 + 2) * 4 + index->size / 57 + 4096;
         if (download_encoded(url, cache_path, encoded_max) != 0) {
