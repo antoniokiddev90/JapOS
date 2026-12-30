@@ -1252,7 +1252,12 @@ void syscall_dispatch(regs_t *regs) {
         break;
     case 169:
         if (current_task->euid != 0) result = -EPERM;
-        else {
+        else if ((int)regs->rdi == 1) {
+            kprintf("system power off requested\n");
+            outw(0x0604, 0x2000);
+            outw(0xb004, 0x2000);
+            result = 0;
+        } else {
             kprintf("system reboot requested\n");
             outb(0x64, 0xfe);
             result = 0;
