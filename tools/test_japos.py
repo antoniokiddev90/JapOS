@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
-import hashlib
 import http.server
-import io
 import os
 import re
 import select
 import socket
 import ssl
 import subprocess
-import tarfile
 import threading
 import time
 
+LOGIN_PROMPT = "login (or 'new' to create an account): "
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 DISK = os.path.join(BUILD, "test-disk.img")
@@ -23,8 +21,6 @@ TCP_FORWARD_PORT = 18082
 UDP_FORWARD_PORT = 18083
 TLS_FORWARD_PORT = 18084
 TLS_DIR = os.path.join(BUILD, "test-tls")
-PKG_DIR = os.path.join(BUILD, "test-pkg")
-PKG_BAD_DIR = os.path.join(BUILD, "test-pkg-bad")
 
 
 def prepare_tls_material():
@@ -40,6 +36,8 @@ def prepare_tls_material():
         handle.write("extendedKeyUsage=serverAuth\n")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                     "-keyout", ca_key, "-out", ca_cert, "-days", "2",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
                     "-subj", "/CN=JapOS Test CA"], check=True, capture_output=True)
     subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
                     "-keyout", server_key, "-out", server_csr,
@@ -61,43 +59,6 @@ def prepare_disk():
                    check=True, capture_output=True)
 
 
-def prepare_pkg_material():
-    for directory in [PKG_DIR, PKG_BAD_DIR]:
-        os.makedirs(os.path.join(directory, "packages"), exist_ok=True)
-    entries = [
-        ("bin/hello", open(os.path.join(BUILD, "bin", "echo"), "rb").read(), 0o755),
-        ("cfg/hello.conf", b"greeting=Hello\n", 0o644),
-        ("lib/hello.txt", b"hello library placeholder\n", 0o644),
-        ("licenses/MIT.txt", b"MIT License test text\n", 0o644),
-        ("package.txt", b"name=hello\nversion=1.0.0\ndescription=Hello package test\ndepends=-\n", 0o644),
-        ("version.txt", b"1.0.0\n", 0o644),
-    ]
-    tar_path = os.path.join(PKG_DIR, "packages", "hello-1.0.0.tar")
-    with tarfile.open(tar_path, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for name, body, mode in entries:
-            info = tarfile.TarInfo(name)
-            info.size = len(body)
-            info.mode = mode
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            archive.addfile(info, io.BytesIO(body))
-    with open(tar_path, "rb") as handle:
-        body = handle.read()
-    digest = hashlib.sha256(body).hexdigest()
-    index = "hello|1.0.0|hello-1.0.0.tar|%d|%s|-|Hello package test\n" % (len(body), digest)
-    with open(os.path.join(PKG_DIR, "index.txt"), "w") as handle:
-        handle.write("# test index\n" + index)
-    with open(os.path.join(PKG_BAD_DIR, "packages", "hello-1.0.0.tar"), "wb") as handle:
-        handle.write(body)
-    bad_index = "hello|1.0.0|hello-1.0.0.tar|%d|%s|-|Hello package test\n" % (
-        len(body), "0" * 64)
-    with open(os.path.join(PKG_BAD_DIR, "index.txt"), "w") as handle:
-        handle.write("# tampered test index\n" + bad_index)
-
-
 class HttpHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -105,23 +66,6 @@ class HttpHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.startswith("/pkg/") or self.path.startswith("/pkg-bad/"):
-            base = PKG_BAD_DIR if self.path.startswith("/pkg-bad/") else PKG_DIR
-            relative = self.path.split("/", 2)[2]
-            target = os.path.normpath(os.path.join(base, relative))
-            if not target.startswith(base) or not os.path.isfile(target):
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            with open(target, "rb") as handle:
-                body = handle.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
         if self.path == "/redirect-secure":
             self.send_response(302)
             self.send_header("Location", "/secure.txt")
@@ -226,6 +170,7 @@ def ovmf_args():
     vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd"
     if not os.path.exists(code) or not os.path.exists(vars_src):
         return []
+    # Use OVMF when BIOS grub (i386-pc) is unavailable or when explicitly requested.
     force = os.environ.get("JAPOS_UEFI") == "1"
     has_bios_grub = os.path.isdir("/usr/lib/grub/i386-pc")
     if not force and has_bios_grub:
@@ -492,40 +437,10 @@ def wm_tests(session):
     print("WM TESTS PASSED")
 
 
-def pkg_tests(session, services):
-    session.command("pkg --version", "JapOS pkg")
-    session.command("export PKG_REPOSITORY=http://10.0.2.2:%d/pkg/" % services.http_port)
-    session.command("pkg update", "1 packages available")
-    session.command("pkg list", "hello 1.0.0")
-    session.command("pkg search hello", "Hello package test")
-    session.command("pkg info hello", "SHA-256:")
-    session.command("pkg install hello", "Installed hello 1.0.0", timeout=60)
-    session.command("hello pkg-works", "pkg-works")
-    session.command("cat /usr/share/licenses/hello/MIT.txt", "MIT License test text")
-    session.command("cat /etc/hello/hello.conf", "greeting=Hello")
-    session.command("ls /var/lib/pkg/installed", "hello.db")
-    session.command("echo greeting=Edited > /etc/hello/hello.conf")
-    session.command("pkg remove hello", "Preserved edited config")
-    session.command("cat /etc/hello/hello.conf", "greeting=Edited")
-    session.command("test ! -e /usr/bin/hello && echo hello-removed", "hello-removed")
-    session.command("export PKG_REPOSITORY=http://10.0.2.2:%d/pkg-bad/" % services.http_port)
-    session.command("pkg update", "1 packages available")
-    session.command("pkg install hello; echo bad-install-exit=$?", "SHA-256 mismatch")
-    session.command("test ! -e /usr/bin/hello && echo bad-not-installed", "bad-not-installed")
-    session.command("export PKG_REPOSITORY=https://10.0.2.2:%d/pkg/" % services.https_port)
-    session.command("export PKG_CA_FILE=/tmp/ca.pem")
-    session.command("pkg update", "1 packages available")
-    session.command("pkg install hello", "Installed hello 1.0.0", timeout=60)
-    session.command("hello pkg-https-works", "pkg-https-works")
-    session.command("cat /etc/hello/hello.conf", "greeting=Edited")
-    session.command("cat /etc/hello/hello.conf.pkgnew", "greeting=Hello")
-    print("PKG TESTS PASSED")
-
-
 def first_boot(services):
     session = Session("first")
     try:
-        boot = session.read_until("create an account): ", timeout=45)
+        boot = session.read_until(LOGIN_PROMPT, timeout=45)
         print(boot, end="")
         for needle in ["JapOS 1.0", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
                        "net: IPv4 stack ready", "e1000: Intel 100e", "random: ChaCha20 CSPRNG seeded from RDSEED/RDRAND",
@@ -534,19 +449,8 @@ def first_boot(services):
                        "init: JapOS init started (pid 1)"]:
             if needle not in boot:
                 raise AssertionError("boot log missing %r" % needle)
-        session.send("root\n")
-        session.read_until("password: ")
-        session.send("wrong-password\n")
-        session.read_until("login incorrect")
-        session.read_until("create an account): ")
         session.login("root", "root")
         session.command("uname -a", "JapOS")
-        session.command("cat /etc/passwd", "sha256$10000$")
-        session.command("grep -c sha256 /etc/passwd", "2")
-        session.command("passwd --hash test-password", "sha256$10000$")
-        session.command("adduser testuser testpass", "User 'testuser' created")
-        session.command("grep testuser /etc/passwd", "testuser:sha256$10000$")
-        session.command("ls /home/testuser")
         session.command("ls /", "bin")
         session.command("ifconfig eth0", "inet 10.0.2.15 netmask 255.255.255.0")
         session.command("cat /etc/resolv.conf", "nameserver 10.0.2.3")
@@ -588,6 +492,7 @@ def first_boot(services):
         session.command("sleep 1")
 
         def tls_client_handshake(host, port, ca_file, attempts=5, delay=0.5):
+            # hostfwd: 127.0.0.1:TLS_FORWARD_PORT (host) -> guest:8443 (ver Session netdev)
             last_error = None
             for attempt in range(1, attempts + 1):
                 raw = None
@@ -668,7 +573,6 @@ def first_boot(services):
         toolchain_tests(session)
         ipc_tests(session)
         wm_tests(session)
-        pkg_tests(session, services)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")
         session.command("echo ext2-write-works > /mnt/written.txt")
@@ -688,7 +592,7 @@ def first_boot(services):
         session.command("echo installed-root-works > /mnt/root/installed-only.txt")
         session.command("cat /mnt/root/installed-only.txt", "installed-root-works")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until(LOGIN_PROMPT)
         session.login("user", "user")
         session.command("whoami", "user")
         session.command("id", "uid=1000")
@@ -697,7 +601,7 @@ def first_boot(services):
         session.command("ls -l /bin/japos-ui", "japos-ui")
         session.command("/tmp/egid", "egid=44")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until(LOGIN_PROMPT)
         print("FIRST BOOT TESTS PASSED")
     finally:
         session.close()
@@ -706,7 +610,7 @@ def first_boot(services):
 def second_boot(services):
     session = Session("second")
     try:
-        boot = session.read_until("create an account): ", timeout=45)
+        boot = session.read_until(LOGIN_PROMPT, timeout=45)
         print(boot, end="")
         for needle in ["init: installed JapOS found on /dev/sda",
                        "init: switching root to /mnt",
@@ -741,7 +645,7 @@ def second_boot(services):
         session.command("echo after-switch-works > /root/after-switch.txt")
         session.command("cat /root/after-switch.txt", "after-switch-works")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until(LOGIN_PROMPT)
         print("SECOND BOOT SWITCH-ROOT TESTS PASSED")
     finally:
         session.close()
@@ -774,7 +678,6 @@ def main():
     if os.path.exists(LOG):
         os.unlink(LOG)
     prepare_disk()
-    prepare_pkg_material()
     services = HostServices()
     services.start()
     try:

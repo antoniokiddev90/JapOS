@@ -141,8 +141,12 @@ static int tls_handshake(struct japos_tls *tls, const struct japos_tls_options *
         if (result == 0) break;
         if (result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE) {
             uint32_t flags = mbedtls_ssl_get_verify_result(&tls->ssl);
-            if (flags != 0 && flags != (uint32_t)-1) set_verify_error(tls, flags);
-            else set_error(tls, "TLS handshake failed", result);
+            if (flags != 0 && flags != (uint32_t)-1 &&
+                flags != MBEDTLS_X509_BADCERT_SKIP_VERIFY) {
+                set_verify_error(tls, flags);
+            } else {
+                set_error(tls, "TLS handshake failed", result);
+            }
             return -1;
         }
         struct timespec now;
