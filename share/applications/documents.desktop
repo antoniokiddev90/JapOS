@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Documents
+Comment=Write formatted documents
+Exec=/usr/apps/documents
+Icon=documents
+Type=Application
+Categories=Office;WordProcessor;

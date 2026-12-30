@@ -1,8 +1,6 @@
 #include "kernel.h"
 
-struct task *current_task;
 struct task *task_list;
-volatile int need_resched;
 static int next_pid = 1;
 static __attribute__((aligned(16))) uint8_t default_fxstate[512];
 extern char boot_stack_top;
@@ -20,11 +18,15 @@ static void kernel_thread_entry(void) {
 }
 static void user_task_entry(void) {
     struct task *task = current_task;
-    enter_user(task->user_rip, task->user_rsp);
+    uint64_t rip = task->user_rip;
+    uint64_t rsp = task->user_rsp;
+    bkl_release();
+    enter_user(rip, rsp);
 }
 static void fork_child_entry(void) {
     struct task *task = current_task;
     if (task->pending & ~task->blocked) signal_deliver(&task->fork_regs);
+    bkl_release();
     return_to_user(&task->fork_regs);
 }
 static void setup_task_stack(struct task *task, void (*entry)(void)) {
@@ -42,6 +44,9 @@ static struct task *task_alloc(const char *name, int priority) {
     task->ppid = current_task ? current_task->pid : 0;
     task->pgid = current_task ? current_task->pgid : task->pid;
     task->state = TASK_READY;
+    task->cpu = -1;
+    task->last_cpu = current_task ? current_task->last_cpu : 0;
+    task->bkl_depth = 1;
     task->priority = priority >= 1 && priority <= 10 ? priority : 5;
     task->timeslice = timeslice_for(task->priority);
     task->ticks_left = task->timeslice;
@@ -82,7 +87,10 @@ void sched_init(void) {
     strcpy(idle->cwd, "/");
     strcpy(idle->name, "idle");
     idle->next = NULL;
+    idle->cpu = 0;
+    idle->last_cpu = 0;
     task_list = idle;
+    cpus[0].idle = idle;
     current_task = idle;
     kprintf("sched: preemptive priority scheduler ready\n");
 }
@@ -111,32 +119,47 @@ struct task *task_find(int pid) {
     }
     return NULL;
 }
+int sched_ready_count(void) {
+    int count = 0;
+    for (struct task *task = task_list; task; task = task->next) {
+        if (task->state == TASK_READY && task->pid != 0) count++;
+    }
+    return count;
+}
 void schedule(void) {
     cli();
     if (!current_task) return;
+    struct cpu_info *cpu = smp_this_cpu();
     need_resched = 0;
     struct task *best = NULL;
     int best_effective = 100;
+    int best_affinity = 0;
     for (struct task *task = task_list; task; task = task->next) {
         if (task->state != TASK_READY) continue;
         if (task->pid == 0) continue;
         int aging = (int)(task->wait_ticks / 200);
         if (aging > 5) aging = 5;
         int effective = task->priority - aging;
+        int affinity = task->last_cpu == cpu->cpu_id ? 1 : 0;
         if (!best || effective < best_effective ||
-            (effective == best_effective && task->wait_ticks > best->wait_ticks)) {
+            (effective == best_effective && affinity > best_affinity) ||
+            (effective == best_effective && affinity == best_affinity &&
+             task->wait_ticks > best->wait_ticks)) {
             best = task;
             best_effective = effective;
+            best_affinity = affinity;
         }
     }
     struct task *prev = current_task;
     if (!best) {
         if (prev->state == TASK_RUNNING || prev->state == TASK_READY) {
             prev->state = TASK_RUNNING;
+            prev->cpu = cpu->cpu_id;
+            prev->last_cpu = cpu->cpu_id;
             prev->ticks_left = timeslice_for(prev->priority);
             return;
         }
-        best = task_find(0);
+        best = cpu->idle;
         if (!best || best == prev) return;
     }
     if (best == prev) {
@@ -144,15 +167,44 @@ void schedule(void) {
         return;
     }
     if (prev->state == TASK_RUNNING) prev->state = TASK_READY;
+    prev->cpu = -1;
     best->state = TASK_RUNNING;
+    best->cpu = cpu->cpu_id;
+    best->last_cpu = cpu->cpu_id;
     best->wait_ticks = 0;
     best->ticks_left = timeslice_for(best->priority);
+    cpu->idle_waiting = 0;
+    smp_lapic_timer_set_masked(best == cpu->idle);
     __asm__ volatile("fxsave %0" : "=m"(prev->fxstate));
     __asm__ volatile("fxrstor %0" : : "m"(best->fxstate));
     current_task = best;
     tss_set_rsp0(best->kernel_stack_top);
-    if (best->as && best->as != prev->as) vmm_switch(best->as);
+    if (best->as) vmm_switch(best->as);
+    bkl_transfer(best);
+    smp_kick_idle_if_needed();
     switch_context(&prev->kernel_rsp, best->kernel_rsp);
+}
+void idle_loop(void) {
+    struct cpu_info *cpu = smp_this_cpu();
+    for (;;) {
+        cli();
+        bkl_acquire();
+        schedule();
+        cpu->idle_waiting = 1;
+        int ready = sched_ready_count();
+        bkl_release();
+        if (ready > 0) continue;
+        cli();
+        if (need_resched) {
+            need_resched = 0;
+            sti();
+            continue;
+        }
+        smp_lapic_timer_set_masked(1);
+        __asm__ volatile("sti; hlt" ::: "memory");
+        smp_lapic_timer_set_masked(0);
+        cpu->idle_waiting = 0;
+    }
 }
 void task_yield(void) {
     schedule();
@@ -162,10 +214,14 @@ void task_block(void) {
     schedule();
 }
 void task_wake(struct task *task) {
-    if (task && task->state == TASK_BLOCKED) task->state = TASK_READY;
+    if (task && task->state == TASK_BLOCKED) {
+        task->state = TASK_READY;
+        smp_kick_idle_if_needed();
+    }
 }
 void timer_tick(void) {
     tick_count++;
+    jmod_irq_tick();
     for (struct task *task = task_list; task; task = task->next) {
         if (task->state == TASK_READY) task->wait_ticks++;
         if (task->state == TASK_BLOCKED && task->sleep_until && task->sleep_until <= tick_count) {
@@ -177,13 +233,12 @@ void timer_tick(void) {
             signal_send(task, SIGALRM);
         }
     }
-    if (current_task && current_task->pid != 0) {
+    if (current_task && current_task != smp_this_cpu()->idle) {
         if (--current_task->ticks_left <= 0) need_resched = 1;
-    } else if (current_task && current_task->pid == 0) {
-        for (struct task *task = task_list; task; task = task->next) {
-            if (task->state == TASK_READY && task->pid != 0) need_resched = 1;
-        }
+    } else if (sched_ready_count() > 0) {
+        need_resched = 1;
     }
+    smp_kick_idle_if_needed();
 }
 void task_exit(int code) {
     struct task *task = current_task;
@@ -200,7 +255,20 @@ void task_exit(int code) {
     task->state = TASK_ZOMBIE;
     for (struct task *child = task_list; child; child = child->next) {
         if (child->ppid == task->pid && child->state != TASK_DEAD) child->ppid = 1;
+        if (child->tracer_pid == task->pid && child->state != TASK_DEAD) {
+            child->tracer_pid = 0;
+            if (child->state == TASK_STOPPED && child->debug_regs) {
+                child->debug_regs = NULL;
+                child->stop_reported = 1;
+                child->state = TASK_READY;
+            }
+        }
     }
+    if (task->tracer_pid && task->tracer_pid != task->ppid) {
+        struct task *tracer = task_find(task->tracer_pid);
+        if (tracer) task_wake(tracer);
+    }
+    task->debug_regs = NULL;
     struct task *parent = task_find(task->ppid);
     if (parent) {
         signal_send(parent, SIGCHLD);
@@ -252,6 +320,7 @@ int task_fork(regs_t *regs) {
     child->user_rsp = regs->user_rsp;
     setup_task_stack(child, fork_child_entry);
     child->state = TASK_READY;
+    smp_kick_idle_if_needed();
     return child->pid;
 }
 void signal_send(struct task *task, int sig) {
@@ -262,7 +331,10 @@ void signal_send(struct task *task, int sig) {
     }
     if (sig == SIGKILL && task->state == TASK_STOPPED) task->state = TASK_READY;
     task->pending |= 1ULL << sig;
-    if (task->state == TASK_BLOCKED) task->state = TASK_READY;
+    if (task->state == TASK_BLOCKED) {
+        task->state = TASK_READY;
+        smp_kick_idle_if_needed();
+    }
 }
 int signal_interrupt_pending(struct task *task) {
     if (!task) return 0;
@@ -289,9 +361,20 @@ void signal_deliver(regs_t *regs) {
         if (sig == SIGCONT && handler == 0) continue;
         if (sig == SIGSTOP) {
             task->state = TASK_STOPPED;
+            task->stop_signal = SIGSTOP;
+            task->stop_reported = 0;
+            if (task->tracer_pid) task->debug_regs = regs;
             struct task *parent = task_find(task->ppid);
             if (parent && parent->state == TASK_BLOCKED) parent->state = TASK_READY;
+            if (task->tracer_pid && task->tracer_pid != task->ppid) {
+                struct task *tracer = task_find(task->tracer_pid);
+                if (tracer) task_wake(tracer);
+            }
             schedule();
+            if (task->debug_regs == regs) {
+                task->debug_regs = NULL;
+                task->stop_reported = 1;
+            }
             continue;
         }
         if (sig != SIGKILL && handler > 1 && (regs->cs & 3) == 3) {

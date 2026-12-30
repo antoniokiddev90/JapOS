@@ -556,12 +556,26 @@ int jmod_custom_poll(const char *name, int events) {
     if (events & 0x004) result |= 0x004;
     return result;
 }
+static uint64_t irq_masked_at[16];
 void jmod_irq_notify(uint8_t irq) {
+    int claimed = 0;
     for (struct jmod_module *mod = module_list; mod; mod = mod->next) {
         if (mod->has_pci && mod->irq == irq && (mod->manifest.caps & JMOD_CAP_IRQ)) {
             mod->irq_count++;
-            pic_mask(irq);
+            claimed = 1;
             wake_task(mod->irq_waiter);
+        }
+    }
+    if (claimed && irq < 16) {
+        pic_mask(irq);
+        irq_masked_at[irq] = tick_count;
+    }
+}
+void jmod_irq_tick(void) {
+    for (int irq = 0; irq < 16; irq++) {
+        if (irq_masked_at[irq] && tick_count - irq_masked_at[irq] >= 2) {
+            irq_masked_at[irq] = 0;
+            pic_unmask((uint8_t)irq);
         }
     }
 }
@@ -1019,7 +1033,10 @@ static int64_t sys_jmod_irq_wait(regs_t *regs) {
     if (result != 0) return result;
     int timeout_ms = (int)regs->rdi;
     uint64_t deadline = timeout_ms < 0 ? 0 : tick_count + (uint64_t)timeout_ms;
-    if (mod->has_pci && mod->irq < 16) pic_unmask(mod->irq);
+    if (mod->has_pci && mod->irq < 16) {
+        irq_masked_at[mod->irq] = 0;
+        pic_unmask(mod->irq);
+    }
     while (mod->irq_count == mod->irq_seen) {
         if (mod->state != JMOD_STATE_RUNNING) return -ENODEV;
         if (timeout_ms == 0) return -EAGAIN;

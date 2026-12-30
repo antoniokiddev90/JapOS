@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Settings
+Comment=Configure appearance, network, modules, users and power
+Exec=/usr/apps/settings
+Icon=settings
+Type=Application
+Categories=System;Settings;

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Backup
+Comment=Back up and restore your home directory
+Exec=/usr/apps/backup
+Icon=backup
+Type=Application
+Categories=System;Utility;

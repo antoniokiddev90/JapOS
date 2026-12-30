@@ -241,7 +241,7 @@ def ovmf_args():
 
 
 class Session:
-    def __init__(self, label, extra_args=None, default_net=True):
+    def __init__(self, label, extra_args=None, default_net=True, boot="text", disk=None):
         if os.path.exists(MONITOR):
             os.unlink(MONITOR)
         self.label = label
@@ -251,10 +251,11 @@ class Session:
             "-cpu", "qemu64,+rdrand,+rdseed",
         ] + ovmf_args() + [
             "-cdrom", os.path.join(BUILD, "japos.iso"),
+            "-boot", "order=d",
             "-serial", "stdio",
             "-display", "none",
             "-monitor", "unix:" + MONITOR + ",server,nowait",
-            "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
+            "-drive", "file=" + (disk or DISK) + ",format=raw,if=none,id=disk0",
             "-device", "ahci,id=ahci0",
             "-device", "ide-hd,drive=disk0,bus=ahci0.0",
         ]
@@ -279,6 +280,15 @@ class Session:
         )
         self.buffer = b""
         self.log = open(LOG, "ab")
+        self.boot = boot
+        if boot in ("text", "live", "installer"):
+            threading.Thread(target=self.select_grub_entry, daemon=True).start()
+    def select_grub_entry(self):
+        downs = {"live": 1, "text": 2, "installer": 3}[self.boot]
+        time.sleep(0.8)
+        for _ in range(downs):
+            self.monitor("sendkey down")
+        self.monitor("sendkey ret")
 
     def read_until(self, needle, timeout=30):
         deadline = time.time() + timeout
@@ -478,6 +488,24 @@ def wm_tests(session):
     session.command("ls /usr/share/icons", "files.png")
     session.command("ls /usr/share/wallpapers", "default.jpg")
     session.command("ls /usr/share/applications", "files.desktop")
+    session.command("ls /usr/share/applications", "settings.desktop")
+    session.command("ls /usr/share/applications", "software.desktop")
+    session.command("ls /usr/share/applications", "browser.desktop")
+    session.command("ls /usr/share/icons", "browser.png")
+    session.command("cat /usr/share/applications/browser.desktop",
+                    "Exec=/usr/bin/browser")
+    session.command("cat /usr/share/browser/japsearch.html", "JapSearch")
+    session.command("ls /usr/share/icons", "software.png")
+    for name in ["documents", "spreadsheet", "calendar", "contacts",
+                 "music", "pdfviewer", "mail", "backup"]:
+        session.command("ls /usr/share/applications", name + ".desktop")
+        session.command("ls /usr/share/icons", name + ".png")
+    session.command("ls /bin", "jap-backup")
+    session.command("ls /bin", "jap-update")
+    session.command("/usr/apps/documents --selftest", "PASS", timeout=60)
+    session.command("/usr/apps/spreadsheet --selftest", "PASS", timeout=60)
+    session.command("/usr/apps/calendar --selftest", "PASS", timeout=60)
+    session.command("/usr/apps/contacts --selftest", "PASS", timeout=60)
     session.command("ls /usr/lib", "libgui.a")
     session.command("ls /usr/include", "gui.h")
     session.command("cat /etc/ui.conf", "wallpaper=default")
@@ -499,7 +527,9 @@ def wm_tests(session):
     session.command("/tmp/guihello; echo guihello-exit=$?", "guihello-exit=3")
     output = session.command("ls /usr/apps")
     for name in ["files", "notes", "term", "tasks", "image_viewer",
-                 "snake", "tetris", "pong"]:
+                 "settings", "software", "documents", "spreadsheet",
+                 "calendar", "contacts", "music", "pdfviewer", "mail",
+                 "backup", "snake", "tetris", "pong"]:
         if name not in output.split():
             raise AssertionError("/usr/apps missing app %r" % name)
     output = session.command("/usr/apps/snake; echo snake-exit=$?")
@@ -527,7 +557,30 @@ def wm_tests(session):
         session.command("cat /tmp/ui.log", "using framebuffer fallback")
     session.command("cat /proc/ipc", "ui")
     session.command("/tmp/guihello", "guihello-ok")
+    guest_write(session, "/tmp/clip.c", [
+        "#include <gui.h>",
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "int main(int argc, char **argv) {",
+        "gui_t *g = gui_connect(\"clip-test\"); if (!g) return 1;",
+        "if (argc > 1 && strcmp(argv[1], \"set\") == 0)",
+        "printf(\"clip-set=%d\\n\", gui_clipboard_set_text(g, \"suite-clipboard\"));",
+        "else if (argc > 1 && strcmp(argv[1], \"notify\") == 0)",
+        "printf(\"notify=%d\\n\", gui_notify(g, \"Suite\", \"Desktop services\", GUI_NOTIFY_LOW));",
+        "else { char *p = gui_clipboard_get_text(g);",
+        "printf(\"clip-get=%s\\n\", p ? p : \"(null)\"); free(p); }",
+        "gui_disconnect(g); return 0; }",
+    ])
+    session.command("cc /tmp/clip.c -lgui -o /tmp/clip", timeout=90)
+    session.command("/tmp/clip set", "clip-set=0")
+    session.command("/tmp/clip get", "clip-get=suite-clipboard")
+    session.command("/tmp/clip notify", "notify=0")
     session.command("guibench --frames 5 --windows 2", "guibench: screen=", timeout=60)
+    session.command("guibench --scenario surface --frames 5 --windows 1",
+                    "scenario=surface", timeout=60)
+    session.command("guibench --scenario drag --frames 5 --windows 1",
+                    "scenario=drag", timeout=60)
     output = session.command("guidemo > /tmp/guidemo.log 2>&1 &")
     demo_pid = background_pid(output)
     time.sleep(2)
@@ -632,6 +685,7 @@ def pkg_tests(session, services):
 
 
 def module_tests(session):
+    session.command("modctl unload rtl8139; modctl unload pci-core; echo autodetect-cleared", "autodetect-cleared")
     output = session.command("ls /lib/modules", "rtl8139.jmod")
     for name in ["pci-core", "virtio-net", "ne2k-pci", "pcnet", "e1000e",
                  "igb", "r8169", "virtio-blk", "nvme", "piix-ide",
@@ -737,9 +791,9 @@ def driver_boot():
     ]
     session = Session("drivers", extra_args=extra, default_net=False)
     try:
-        session.read_until("create an account): ", timeout=45)
+        session.read_until("create an account) [", timeout=45)
         session.login("root", "root")
-        session.command("modctl load e1000e", "loaded e1000e")
+        session.command("modctl list | grep e1000e || modctl load e1000e", "e1000e")
         session.command("udhcp eth0", "10.0.2.15")
         session.command("ping -c 3 10.0.2.2",
                         "3 packets transmitted, 3 received")
@@ -749,20 +803,20 @@ def driver_boot():
                 ("piix-ide", "ide0", "JAPOS-IDE-PATTERN"),
                 ("lsi-scsi", "lsiscsi0", "JAPOS-LSI-PATTERN"),
                 ("virtio-scsi", "vscsi0", "JAPOS-VSCSI-PATTERN")]:
-            session.command("modctl load " + module, "loaded " + module)
+            session.command("modctl list | grep %s || modctl load %s" % (module, module), module)
             session.command("head /dev/" + device, pattern)
             session.command("echo JAPOS-%s-WRITE-OK > /dev/%s" %
                             (device.upper(), device))
             session.command("head /dev/" + device,
                             "JAPOS-%s-WRITE-OK" % device.upper())
-        session.command("modctl load usb-storage", "loaded usb-storage")
+        session.command("modctl list | grep usb-storage || modctl load usb-storage", "usb-storage")
         session.command("head /dev/usb0", "JAPOS-USB-PATTERN")
         session.command("echo JAPOS-USB0-WRITE-OK > /dev/usb0")
         session.command("head /dev/usb0", "JAPOS-USB0-WRITE-OK")
         session.command("modctl unload ehci; echo ehci-unload-exit=$?",
                         "ehci-unload-exit=1")
         session.command("modctl unload usb-storage", "unloaded usb-storage")
-        session.command("modctl load usb-storage", "loaded usb-storage")
+        session.command("modctl list | grep usb-storage || modctl load usb-storage", "usb-storage")
         session.command("head /dev/usb0", "JAPOS-USB0-WRITE-OK")
         session.command("modctl unload nvme", "unloaded nvme")
         session.command("modctl load nvme", "loaded nvme")
@@ -783,12 +837,42 @@ def driver_boot():
                                  (name, head))
 
 
+def config_installer_tests(session):
+    session.command("cat /proc/cmdline", "jap.mode=text")
+    session.command("japconf list", "system.gui_boot")
+    session.command("japconf get system.profile", "desktop")
+    session.command("japconf set system.profile bogus; echo bad-profile-exit=$?", "bad-profile-exit=1")
+    session.command("japconf get system.profile", "desktop")
+    session.command("japconf set desktop.theme light")
+    session.command("japconf apply", "theme")
+    session.command("grep theme /etc/ui.conf", "light")
+    session.command("japconf set desktop.theme dark && japconf apply")
+    session.command("japconf validate", "valid")
+    session.command("jap-install --list-disks", "disk path=/dev/sda")
+    session.command("jap-install --device /dev/sda --format ext2 --profile developer --packages lua-5.3,zepto --dry-run", "dry run")
+    print("CONFIG AND INSTALLER PLAN TESTS PASSED")
+
+def live_boot_test():
+    session = Session("live", boot="live")
+    try:
+        boot = session.read_until("live session", timeout=45)
+        if "autodetect" not in boot and "driver" not in boot:
+            print(boot[-2000:])
+        time.sleep(4)
+        session.screenshot()
+        if not os.path.exists(SCREENSHOT_PPM) or os.path.getsize(SCREENSHOT_PPM) < 10000:
+            raise AssertionError("live screenshot missing or too small")
+        print("LIVE BOOT TEST PASSED")
+    finally:
+        session.close()
+
+
 def first_boot(services):
     session = Session("first")
     try:
-        boot = session.read_until("create an account): ", timeout=45)
+        boot = session.read_until("create an account) [", timeout=45)
         print(boot, end="")
-        for needle in ["JapOS 1.0", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
+        for needle in ["JapOS 1.5", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
                        "net: IPv4 stack ready", "e1000: Intel 100e", "random: ChaCha20 CSPRNG seeded from RDSEED/RDRAND",
                        "eth0: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
                        "mouse: PS/2 mouse ready on IRQ12",
@@ -799,7 +883,7 @@ def first_boot(services):
         session.read_until("password: ")
         session.send("wrong-password\n")
         session.read_until("login incorrect")
-        session.read_until("create an account): ")
+        session.read_until("create an account) [")
         session.login("root", "root")
         session.command("uname -a", "JapOS")
         session.command("cat /etc/passwd", "sha256$10000$")
@@ -933,6 +1017,7 @@ def first_boot(services):
         gl_tests(session)
         pkg_tests(session, services)
         module_tests(session)
+        config_installer_tests(session)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")
         session.command("echo ext2-write-works > /mnt/written.txt")
@@ -952,7 +1037,7 @@ def first_boot(services):
         session.command("echo installed-root-works > /mnt/root/installed-only.txt")
         session.command("cat /mnt/root/installed-only.txt", "installed-root-works")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until("create an account) [")
         session.login("user", "user")
         session.command("whoami", "user")
         session.command("id", "uid=1000")
@@ -962,7 +1047,7 @@ def first_boot(services):
         session.command("/tmp/egid", "egid=44")
         session.command("modctl load rtl8139; echo load-exit=$?", "root required")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until("create an account) [")
         print("FIRST BOOT TESTS PASSED")
     finally:
         session.close()
@@ -971,7 +1056,7 @@ def first_boot(services):
 def second_boot(services):
     session = Session("second")
     try:
-        boot = session.read_until("create an account): ", timeout=45)
+        boot = session.read_until("create an account) [", timeout=45)
         print(boot, end="")
         for needle in ["init: installed JapOS found on /dev/sda",
                        "init: switching root to /mnt",
@@ -1006,7 +1091,7 @@ def second_boot(services):
         session.command("echo after-switch-works > /root/after-switch.txt")
         session.command("cat /root/after-switch.txt", "after-switch-works")
         session.send("exit\n")
-        session.read_until("create an account): ")
+        session.read_until("create an account) [")
         print("SECOND BOOT SWITCH-ROOT TESTS PASSED")
     finally:
         session.close()
@@ -1043,6 +1128,7 @@ def main():
     services = HostServices()
     services.start()
     try:
+        live_boot_test()
         first_boot(services)
         driver_boot()
         second_boot(services)

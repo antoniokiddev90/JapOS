@@ -24,38 +24,38 @@ struct tss {
     uint16_t reserved3;
     uint16_t iomap_base;
 } __attribute__((packed));
-static struct gdt_entry gdt[7];
-static struct tss tss;
-static void gdt_set(int index, uint8_t access, uint8_t granularity) {
-    gdt[index].limit_low = 0xffff;
-    gdt[index].base_low = 0;
-    gdt[index].base_mid = 0;
-    gdt[index].access = access;
-    gdt[index].granularity = granularity;
-    gdt[index].base_high = 0;
+static struct gdt_entry gdt[MAX_CPUS][7];
+static struct tss tss[MAX_CPUS];
+static void gdt_set(int cpu_id, int index, uint8_t access, uint8_t granularity) {
+    gdt[cpu_id][index].limit_low = 0xffff;
+    gdt[cpu_id][index].base_low = 0;
+    gdt[cpu_id][index].base_mid = 0;
+    gdt[cpu_id][index].access = access;
+    gdt[cpu_id][index].granularity = granularity;
+    gdt[cpu_id][index].base_high = 0;
 }
 void tss_set_rsp0(uint64_t rsp) {
-    tss.rsp0 = rsp;
+    tss[smp_cpu_id()].rsp0 = rsp;
 }
-void gdt_init(void) {
-    memset(gdt, 0, sizeof(gdt));
-    memset(&tss, 0, sizeof(tss));
-    tss.iomap_base = sizeof(tss);
-    gdt_set(1, 0x9a, 0xaf);
-    gdt_set(2, 0x92, 0xcf);
-    gdt_set(3, 0xfa, 0xaf);
-    gdt_set(4, 0xf2, 0xcf);
-    uint64_t base = (uint64_t)&tss;
-    uint64_t limit = sizeof(tss) - 1;
-    gdt[5].limit_low = limit & 0xffff;
-    gdt[5].base_low = base & 0xffff;
-    gdt[5].base_mid = (base >> 16) & 0xff;
-    gdt[5].access = 0x89;
-    gdt[5].granularity = (limit >> 16) & 0x0f;
-    gdt[5].base_high = (base >> 24) & 0xff;
-    gdt[6].limit_low = (base >> 32) & 0xffff;
-    gdt[6].base_low = (base >> 48) & 0xffff;
-    struct gdt_ptr ptr = { sizeof(gdt) - 1, (uint64_t)gdt };
+void gdt_init_cpu(int cpu_id) {
+    memset(gdt[cpu_id], 0, sizeof(gdt[cpu_id]));
+    memset(&tss[cpu_id], 0, sizeof(tss[cpu_id]));
+    tss[cpu_id].iomap_base = sizeof(tss[cpu_id]);
+    gdt_set(cpu_id, 1, 0x9a, 0xaf);
+    gdt_set(cpu_id, 2, 0x92, 0xcf);
+    gdt_set(cpu_id, 3, 0xfa, 0xaf);
+    gdt_set(cpu_id, 4, 0xf2, 0xcf);
+    uint64_t base = (uint64_t)&tss[cpu_id];
+    uint64_t limit = sizeof(tss[cpu_id]) - 1;
+    gdt[cpu_id][5].limit_low = limit & 0xffff;
+    gdt[cpu_id][5].base_low = base & 0xffff;
+    gdt[cpu_id][5].base_mid = (base >> 16) & 0xff;
+    gdt[cpu_id][5].access = 0x89;
+    gdt[cpu_id][5].granularity = (limit >> 16) & 0x0f;
+    gdt[cpu_id][5].base_high = (base >> 24) & 0xff;
+    gdt[cpu_id][6].limit_low = (base >> 32) & 0xffff;
+    gdt[cpu_id][6].base_low = (base >> 48) & 0xffff;
+    struct gdt_ptr ptr = { sizeof(gdt[cpu_id]) - 1, (uint64_t)gdt[cpu_id] };
     __asm__ volatile(
         "lgdt %0\n"
         "mov $0x10, %%ax\n"
@@ -70,6 +70,9 @@ void gdt_init(void) {
         "mov $0x28, %%ax\n"
         "ltr %%ax\n"
         : : "m"(ptr) : "rax", "memory");
+}
+void gdt_init(void) {
+    gdt_init_cpu(0);
 }
 
 struct idt_entry {
@@ -93,11 +96,14 @@ void idt_init(void) {
         idt[i].offset_low = handler & 0xffff;
         idt[i].selector = 0x08;
         idt[i].ist = 0;
-        idt[i].type_attr = i == 128 ? 0xee : 0x8e;
+        idt[i].type_attr = (i == 128 || i == 3) ? 0xee : 0x8e;
         idt[i].offset_mid = (handler >> 16) & 0xffff;
         idt[i].offset_high = (handler >> 32) & 0xffffffff;
         idt[i].reserved = 0;
     }
+    idt_load_cpu();
+}
+void idt_load_cpu(void) {
     struct idt_ptr ptr = { sizeof(idt) - 1, (uint64_t)idt };
     __asm__ volatile("lidt %0" : : "m"(ptr));
 }
@@ -187,7 +193,6 @@ void wall_time_set(int64_t seconds) {
     boot_epoch = seconds - (int64_t)(tick_count / 1000);
 }
 
-extern volatile int need_resched;
 static const char *exception_names[32] = {
     "divide error", "debug", "non-maskable interrupt", "breakpoint",
     "overflow", "bound range exceeded", "invalid opcode", "device not available",
@@ -211,6 +216,11 @@ void exception_dispatch(regs_t *regs) {
                     return;
                 }
             }
+            if (debug_is_traced(current_task)) {
+                debug_stop(regs, SIGSEGV);
+                signal_deliver(regs);
+                return;
+            }
             kprintf("segfault pid=%d addr=%p rip=%p err=%lu\n", current_task->pid,
                     (void *)addr, (void *)regs->rip, regs->err_code);
             signal_send(current_task, SIGSEGV);
@@ -218,11 +228,18 @@ void exception_dispatch(regs_t *regs) {
             return;
         }
     }
+    if ((regs->cs & 3) == 3 && current_task && debug_handle_trap(regs)) return;
     if ((regs->cs & 3) == 3 && current_task) {
+        if (debug_is_traced(current_task) && regs->int_no < 32) {
+            debug_stop(regs, regs->int_no == 6 ? SIGILL : SIGSEGV);
+            signal_deliver(regs);
+            return;
+        }
         kprintf("exception %lu (%s) pid=%d rip=%p err=%lu\n", regs->int_no,
                 regs->int_no < 32 ? exception_names[regs->int_no] : "unknown",
                 current_task->pid, (void *)regs->rip, regs->err_code);
-        signal_send(current_task, regs->int_no == 6 ? SIGILL : SIGSEGV);
+        signal_send(current_task, regs->int_no == 6 ? SIGILL :
+                    (regs->int_no == 1 || regs->int_no == 3) ? SIGTRAP : SIGSEGV);
         signal_deliver(regs);
         return;
     }
@@ -238,7 +255,7 @@ void exception_dispatch(regs_t *regs) {
 }
 void irq_dispatch(regs_t *regs) {
     uint8_t irq = (uint8_t)(regs->int_no - 32);
-    if (irq == 0) timer_tick();
+    if (irq == 0) { smp_account_tick(regs); timer_tick(); }
     else if (irq == 1) keyboard_irq();
     else if (irq == 4) serial_irq();
     else if (irq == 12) mouse_irq();
@@ -252,6 +269,19 @@ void irq_dispatch(regs_t *regs) {
     if ((regs->cs & 3) == 3) signal_deliver(regs);
 }
 void interrupt_dispatch(regs_t *regs) {
+    if (regs->int_no == 0xf2) {
+        smp_tlb_ipi_handler();
+        return;
+    }
+    if (regs->int_no == 0xf3) smp_panic_ipi_handler();
+    if (regs->int_no == 0xff) {
+        smp_spurious_handler();
+        return;
+    }
+    if (regs->int_no >= 48 && regs->int_no != 128 &&
+        regs->int_no != 0xf0 && regs->int_no != 0xf1)
+        return;
+    bkl_acquire();
     if (regs->int_no < 32) {
         exception_dispatch(regs);
     } else if (regs->int_no >= 32 && regs->int_no < 48) {
@@ -259,5 +289,14 @@ void interrupt_dispatch(regs_t *regs) {
     } else if (regs->int_no == 128) {
         syscall_dispatch(regs);
         if ((regs->cs & 3) == 3) signal_deliver(regs);
+    } else if (regs->int_no == 0xf0) {
+        smp_timer_tick(regs);
+        if (need_resched) schedule();
+        if ((regs->cs & 3) == 3) signal_deliver(regs);
+    } else if (regs->int_no == 0xf1) {
+        smp_resched_ipi();
+        if (need_resched) schedule();
+        if ((regs->cs & 3) == 3) signal_deliver(regs);
     }
+    bkl_release();
 }

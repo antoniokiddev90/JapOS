@@ -5,16 +5,19 @@ struct dev_private {
     int kind;
     struct blkdev *blk;
     uint64_t partition_offset;
+    uint64_t partition_size;
     char custom_name[32];
 };
 static const struct inode_ops devfs_ops;
-static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint64_t partition_offset) {
+static struct inode *dev_inode_part(uint32_t mode, int kind, struct blkdev *blk,
+                                    uint64_t partition_offset, uint64_t partition_size) {
     struct inode *inode = inode_alloc(mode, &devfs_ops);
     struct dev_private *priv = kmalloc(sizeof(*priv));
     memset(priv, 0, sizeof(*priv));
     priv->kind = kind;
     priv->blk = blk;
     priv->partition_offset = partition_offset;
+    priv->partition_size = partition_size;
     inode->private = priv;
     inode->persistent = 1;
     inode->dev_id = 3;
@@ -22,8 +25,15 @@ static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint
     inode->uid = 0;
     inode->gid = kind == DEV_MOUSE || kind == DEV_FB || kind == DEV_GPU ? VIDEO_GID : 0;
     if (kind == DEV_FB) inode->size = console_fb_size();
-    if (blk) inode->size = blk->sectors * blk->sector_size - partition_offset;
+    if (blk) {
+        uint64_t disk_size = blk->sectors * blk->sector_size;
+        inode->size = partition_size ? partition_size :
+            (partition_offset < disk_size ? disk_size - partition_offset : 0);
+    }
     return inode;
+}
+static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint64_t partition_offset) {
+    return dev_inode_part(mode, kind, blk, partition_offset, 0);
 }
 struct inode *devfs_create_root(void) {
     return dev_inode(S_IFDIR | 0755, DEV_ROOT, NULL, 0);
@@ -155,13 +165,18 @@ static int dev_readdir(struct file *f, uint64_t index, char *name, uint64_t *ino
             return 0;
         }
         current++;
-        if (current == index) {
-            ksnprintf(name, 256, "%s1", blk->name);
-            *ino = 200800 + (uint64_t)(blk->name[2] - 'a');
-            *type = 6;
-            return 0;
+        for (int part = 1; part <= 16; part++) {
+            uint64_t offset = 0;
+            uint64_t size = 0;
+            if (blkdev_partition(blk, part, &offset, &size) != 0) continue;
+            if (current == index) {
+                ksnprintf(name, 256, "%s%d", blk->name, part);
+                *ino = 200800 + (uint64_t)(blk->name[2] - 'a') * 16 + (uint64_t)part;
+                *type = 6;
+                return 0;
+            }
+            current++;
         }
-        current++;
     }
     return -1;
 }
@@ -183,22 +198,11 @@ static struct inode *dev_lookup(struct inode *dir, const char *name) {
         strncpy(priv->custom_name, name, sizeof(priv->custom_name) - 1);
         return inode;
     }
-    struct blkdev *blk = blkdev_find(name);
-    if (blk) return dev_inode(S_IFBLK | 0660, DEV_BLOCK, blk, 0);
-    size_t len = strlen(name);
-    if (len == 4 && name[3] == '1') {
-        char base[4] = { name[0], name[1], name[2], 0 };
-        blk = blkdev_find(base);
-        if (blk) {
-            uint8_t mbr[512];
-            uint64_t offset = 0;
-            if (blk->read_sectors(blk, 0, 1, mbr) == 0 && mbr[510] == 0x55 && mbr[511] == 0xaa) {
-                uint32_t lba = *(uint32_t *)(mbr + 446 + 8);
-                if (lba) offset = (uint64_t)lba * 512;
-            }
-            return dev_inode(S_IFBLK | 0660, DEV_BLOCK, blk, offset);
-        }
-    }
+    struct blkdev *blk = NULL;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    if (blkdev_resolve(name, &blk, &offset, &size) == 0)
+        return dev_inode_part(S_IFBLK | 0660, DEV_BLOCK, blk, offset, size);
     return NULL;
 }
 int devfs_is_fb(struct file *f) {

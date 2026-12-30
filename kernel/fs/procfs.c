@@ -7,7 +7,7 @@ struct proc_private {
     int pid;
     int kind;
 };
-enum proc_kind { PROC_ROOT, PROC_STAT, PROC_MEMINFO, PROC_CPUINFO, PROC_MOUNTS, PROC_UPTIME, PROC_PID_DIR, PROC_CMDLINE, PROC_STATUS, PROC_FD_DIR, PROC_NET_DIR, PROC_NET_DEV, PROC_NET_ROUTE, PROC_NET_ARP, PROC_NET_TCP, PROC_NET_UDP, PROC_IPC, PROC_GPU, PROC_MODULES };
+enum proc_kind { PROC_ROOT, PROC_STAT, PROC_MEMINFO, PROC_CPUINFO, PROC_MOUNTS, PROC_UPTIME, PROC_PID_DIR, PROC_CMDLINE, PROC_STATUS, PROC_FD_DIR, PROC_NET_DIR, PROC_NET_DEV, PROC_NET_ROUTE, PROC_NET_ARP, PROC_NET_TCP, PROC_NET_UDP, PROC_IPC, PROC_GPU, PROC_MODULES, PROC_BOOT_CMDLINE, PROC_SMP };
 static const struct inode_ops procfs_ops;
 static struct inode *proc_inode(uint32_t mode, int kind, int pid, const char *content) {
     struct inode *inode = inode_alloc(mode, &procfs_ops);
@@ -33,26 +33,52 @@ static char *generate_content(int kind, int pid) {
     char *buf = kmalloc(8192);
     memset(buf, 0, 8192);
     if (kind == PROC_STAT) {
-        int tasks = 0, running = 0;
+        int tasks = 0, running = 0, blocked = 0;
         for (struct task *task = task_list; task; task = task->next) {
             tasks++;
             if (task->state == TASK_RUNNING || task->state == TASK_READY) running++;
+            if (task->state == TASK_BLOCKED) blocked++;
         }
-        ksnprintf(buf, 8192, "cpu  %lu 0 %lu %lu 0 0 0 0 0 0\nprocesses %d\nprocs_running %d\nbtime %ld\n",
-                  tick_count / 10, tick_count / 20, tick_count / 10, tasks, running, wall_time_seconds() - (int64_t)(tick_count / 1000));
+        uint64_t user = 0, kernel = 0, idle = 0;
+        for (int i = 0; i < cpu_count; i++) {
+            user += cpus[i].user_ticks;
+            kernel += cpus[i].kernel_ticks;
+            idle += cpus[i].idle_ticks;
+        }
+        size_t used = (size_t)ksnprintf(buf, 8192, "cpu  %lu 0 %lu %lu 0 0 0 0 0 0\n",
+                                        user / 10, kernel / 10, idle / 10);
+        for (int i = 0; i < cpu_count && used + 128 < 8192; i++) {
+            used += (size_t)ksnprintf(buf + used, 8192 - used,
+                                      "cpu%d %lu 0 %lu %lu 0 0 0 0 0 0\n", i,
+                                      cpus[i].user_ticks / 10,
+                                      cpus[i].kernel_ticks / 10,
+                                      cpus[i].idle_ticks / 10);
+        }
+        ksnprintf(buf + used, 8192 - used,
+                  "processes %d\nprocs_running %d\nprocs_blocked %d\nbtime %ld\n",
+                  tasks, running, blocked,
+                  wall_time_seconds() - (int64_t)(tick_count / 1000));
     } else if (kind == PROC_MEMINFO) {
         ksnprintf(buf, 8192,
                   "MemTotal:       %lu kB\nMemFree:        %lu kB\nMemAvailable:   %lu kB\nBuffers:        0 kB\nCached:         0 kB\nSwapTotal:      0 kB\nSwapFree:       0 kB\nHeapUsed:       %lu kB\nHeapTotal:      %lu kB\n",
                   pmm_total_pages() * 4, pmm_free_pages() * 4, pmm_free_pages() * 4,
                   heap_used_bytes() / 1024, heap_total_bytes() / 1024);
     } else if (kind == PROC_CPUINFO) {
-        ksnprintf(buf, 8192,
-                  "processor\t: 0\nvendor_id\t: JapOS\nmodel name\t: x86_64 Virtual CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 4096 KB\nflags\t\t: fpu vme de pse pae msr cx8 apic sep mtrr pge cmov pat pse36 clflush mmx fxsr sse sse2 lm nx\nbogomips\t: 4000.00\n");
+        size_t used = 0;
+        for (int i = 0; i < cpu_count && used + 320 < 8192; i++) {
+            used += (size_t)ksnprintf(buf + used, 8192 - used,
+                      "processor\t: %d\nvendor_id\t: JapOS\nmodel name\t: x86_64 Virtual CPU\napic id\t\t: %u\nonline\t\t: %d\ncpu MHz\t\t: 2000.000\ncache size\t: 4096 KB\nflags\t\t: fpu vme de pse pae msr cx8 apic sep mtrr pge cmov pat pse36 clflush mmx fxsr sse sse2 lm nx\nbogomips\t: 4000.00\n\n",
+                      i, cpus[i].apic_id, cpus[i].online);
+        }
+    } else if (kind == PROC_SMP) {
+        smp_format_proc(buf, 8192);
     } else if (kind == PROC_MOUNTS) {
         vfs_list_mounts(buf, 8192);
     } else if (kind == PROC_UPTIME) {
+        uint64_t idle = 0;
+        for (int i = 0; i < cpu_count; i++) idle += cpus[i].idle_ticks;
         ksnprintf(buf, 8192, "%lu.%02lu %lu.%02lu\n", tick_count / 1000, (tick_count % 1000) / 10,
-                  tick_count / 1000, (tick_count % 1000) / 10);
+                  idle / 1000, (idle % 1000) / 10);
     } else if (kind == PROC_IPC) {
         ipc_format_proc(buf, 8192);
     } else if (kind == PROC_GPU) {
@@ -61,6 +87,8 @@ static char *generate_content(int kind, int pid) {
         jmod_format_proc(buf, 8192);
     } else if (kind >= PROC_NET_DEV && kind <= PROC_NET_UDP) {
         net_format_proc(kind - PROC_NET_DEV + 1, buf, 8192);
+    } else if (kind == PROC_BOOT_CMDLINE) {
+        ksnprintf(buf, 8192, "%s\n", boot_info.cmdline);
     } else if (kind == PROC_CMDLINE) {
         struct task *task = task_find(pid);
         if (task) ksnprintf(buf, 8192, "%s", task->name);
@@ -72,10 +100,11 @@ static char *generate_content(int kind, int pid) {
                                 task->state == TASK_BLOCKED ? "S (sleeping)" :
                                 task->state == TASK_STOPPED ? "T (stopped)" : "Z (zombie)";
             ksnprintf(buf, 8192,
-                      "Name:\t%s\nState:\t%s\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nPriority:\t%d\n",
+                      "Name:\t%s\nState:\t%s\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nPriority:\t%d\nProcessor:\t%d\nCpuTicks:\t%lu\n",
                       task->name, state, task->pid, task->ppid,
                       task->uid, task->euid, task->euid, task->euid,
-                      task->gid, task->egid, task->egid, task->egid, task->priority);
+                      task->gid, task->egid, task->egid, task->egid, task->priority,
+                      task->last_cpu, task->cpu_ticks);
         }
     }
     return buf;
@@ -96,7 +125,8 @@ static int proc_read(struct file *f, void *buf, size_t len) {
 static const struct { const char *name; int kind; } proc_files[] = {
     { "stat", PROC_STAT }, { "meminfo", PROC_MEMINFO }, { "cpuinfo", PROC_CPUINFO },
     { "mounts", PROC_MOUNTS }, { "uptime", PROC_UPTIME }, { "ipc", PROC_IPC },
-    { "gpu", PROC_GPU }, { "modules", PROC_MODULES },
+    { "gpu", PROC_GPU }, { "modules", PROC_MODULES }, { "cmdline", PROC_BOOT_CMDLINE },
+    { "smp", PROC_SMP },
     { "net", PROC_NET_DIR }
 };
 static const struct { const char *name; int kind; } proc_net_files[] = {

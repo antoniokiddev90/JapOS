@@ -2,11 +2,13 @@
 #include "net.h"
 
 void kmain(uint32_t magic, uint64_t info_addr) {
+    smp_early_init();
     serial_init();
     multiboot_parse(magic, info_addr);
+    smp_discover();
     console_init(boot_info.fb_addr, boot_info.fb_pitch, boot_info.fb_width,
                  boot_info.fb_height, boot_info.fb_bpp);
-    kprintf("\033[1;36mJapOS 1.0\033[0m x86_64 kernel booting\n");
+    kprintf("\033[1;36mJapOS 1.5\033[0m x86_64 kernel booting\n");
     if (magic != 0x36d76289) panic("invalid Multiboot2 magic");
     kprintf("multiboot2: info=%p cmdline=%s\n", (void *)info_addr, boot_info.cmdline);
     if (boot_info.fb_addr) {
@@ -85,10 +87,8 @@ void kmain(uint32_t magic, uint64_t info_addr) {
     }
     net_start_thread();
     kprintf("init: starting pid %d\n", init->pid);
-    sti();
-    for (;;) {
-        schedule();
-        sti();
-        cpu_halt();
-    }
+    bkl_acquire();
+    smp_init();
+    bkl_release();
+    idle_loop();
 }

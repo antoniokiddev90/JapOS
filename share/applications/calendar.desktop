@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Calendar
+Comment=Plan events by month and day
+Exec=/usr/apps/calendar
+Icon=calendar
+Type=Application
+Categories=Office;Calendar;

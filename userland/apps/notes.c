@@ -58,6 +58,8 @@ static int has_path;
 static char textbox_text[128] = "";
 static char textbox_shown[128] = "";
 static char status_text[160] = "Untitled";
+static int drag_candidate_x = -1;
+static int drag_candidate_y = -1;
 static char title_text[160] = "";
 static char load_error[64] = "";
 
@@ -418,7 +420,7 @@ static void draw_editor(void) {
 
 static void draw_hint(void) {
     gui_text(gui, win, 14, win_h - 24, 1, COL_MUTED,
-             "Ctrl+S save   Enter in path box opens   Click text to edit   "
+"Ctrl+S save   Ctrl+C/V copy/paste line   Drag line to another app   "
              "Esc quit");
 }
 
@@ -703,6 +705,7 @@ static void do_save(int prefer_current) {
     snprintf(line, sizeof(line), "Saved %.90s (%lu bytes)",
              base_name(current_path), (unsigned long)buf_len);
     set_status(line);
+    gui_notify(gui, "Notes saved", line, GUI_NOTIFY_LOW);
 }
 
 static int try_quit(void) {
@@ -721,6 +724,53 @@ static void move_vertical(int delta) {
     cursor = offset_at_display_col(target_line, goal_col);
 }
 
+static char *current_line_text(void) {
+    int line = cursor_line();
+    size_t start = line_starts[line];
+    size_t end = line_end(line);
+    char *text = malloc(end - start + 1);
+    if (!text) return NULL;
+    memcpy(text, buf + start, end - start);
+    text[end - start] = 0;
+    return text;
+}
+
+static void copy_current_line(int cut) {
+    char *text = current_line_text();
+    if (!text) {
+        set_status("Out of memory.");
+        return;
+    }
+    if (gui_clipboard_set_text(gui, text) != 0) {
+        char line[160];
+        snprintf(line, sizeof(line), "Copy failed: %s", strerror(errno));
+        set_status(line);
+    } else {
+        set_status(cut ? "Line cut to clipboard." : "Line copied to clipboard.");
+        if (cut) {
+            int line = cursor_line();
+            size_t start = line_starts[line];
+            size_t end = line_end(line);
+            if (end < buf_len && buf[end] == '\n') end++;
+            delete_range(start, end);
+        }
+    }
+    free(text);
+}
+
+static void paste_clipboard(void) {
+    char *text = gui_clipboard_get_text(gui);
+    if (!text) {
+        char line[160];
+        snprintf(line, sizeof(line), "Paste failed: %s", strerror(errno));
+        set_status(line);
+        return;
+    }
+    if (insert_bytes(text, strlen(text)) < 0) set_status("Out of memory.");
+    else set_status("Pasted text from clipboard.");
+    free(text);
+}
+
 static int handle_key(struct gui_event *event) {
     struct view_state before = capture_view();
     int key = event->key;
@@ -736,6 +786,13 @@ static int handle_key(struct gui_event *event) {
     }
     if (key == 14) {
         do_new();
+        gui_present(gui, win);
+        return 0;
+    }
+    if (key == 3 || key == 24 || key == 22) {
+        if (key == 22) paste_clipboard();
+        else copy_current_line(key == 24);
+        refresh(before, 1);
         gui_present(gui, win);
         return 0;
     }
@@ -797,8 +854,24 @@ static void handle_mouse(struct gui_event *event) {
         }
         return;
     }
+    if (event->kind == GUI_MOUSE_MOVE && drag_candidate_x >= 0 &&
+        (event->buttons & GUI_MOUSE_LEFT)) {
+        int dx = event->x - drag_candidate_x;
+        int dy = event->y - drag_candidate_y;
+        if (dx * dx + dy * dy > 64) {
+            char *text = current_line_text();
+            if (text && text[0])
+                gui_drag_start_text(gui, win, text, GUI_DRAG_COPY);
+            free(text);
+            drag_candidate_x = -1;
+            drag_candidate_y = -1;
+        }
+        return;
+    }
     if (event->kind != GUI_MOUSE_DOWN) return;
     if (!(event->buttons & GUI_MOUSE_LEFT)) return;
+    drag_candidate_x = event->x;
+    drag_candidate_y = event->y;
     if (event->x < panel_x || event->x >= panel_x + panel_w) return;
     if (event->y < panel_y + 2 ||
         event->y >= panel_y + 2 + visible_lines * LINE_H)
@@ -908,8 +981,39 @@ int main(int argc, char **argv) {
             copy_str(textbox_text, sizeof(textbox_text), event.text);
             if (do_open()) drop_widget_focus(WIDGET_PATH);
             gui_present(gui, win);
+        } else if (event.type == GUI_EV_DROP) {
+            if (event.drop_data && event.drop_format == GUI_CLIPBOARD_TEXT) {
+                if (insert_bytes(event.drop_data, strlen(event.drop_data)) < 0)
+                    set_status("Out of memory.");
+                else
+                    set_status("Dropped text inserted.");
+                draw_editor();
+            } else if (event.drop_data && event.drop_format == GUI_CLIPBOARD_FILES) {
+                char path[APP_PATH_MAX];
+                copy_str(path, sizeof(path), event.drop_data);
+                char *split = strchr(path, '\n');
+                if (split) *split = 0;
+                if (!modified && load_file(path) == 0) {
+                    sync_textbox();
+                    draw_editor();
+                    update_title();
+                    set_status("Opened dropped file.");
+                } else if (insert_bytes(event.drop_data,
+                                        strlen(event.drop_data)) < 0) {
+                    set_status("Out of memory.");
+                } else {
+                    set_status("Dropped file path inserted.");
+                    draw_editor();
+                }
+            }
+            gui_present(gui, win);
+        } else if (event.type == GUI_EV_DRAG_DONE) {
+            set_status(event.kind ? "Drag accepted by target app." :
+                                    "Drag cancelled.");
+            gui_present(gui, win);
         } else if (event.type == GUI_EV_MOUSE) {
-            if (event.kind == GUI_MOUSE_MOVE && event.wheel == 0) continue;
+            if (event.kind == GUI_MOUSE_MOVE && event.wheel == 0 &&
+                !(event.buttons & GUI_MOUSE_LEFT)) continue;
             handle_mouse(&event);
         } else if (event.type == GUI_EV_KEY) {
             if (handle_key(&event)) break;

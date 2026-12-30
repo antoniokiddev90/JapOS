@@ -32,9 +32,19 @@ ICONS = {
     "home": ((234, 88, 12), (234, 88, 12)),
     "trash": ((71, 85, 105), (71, 85, 105)),
     "settings": ((71, 85, 105), (71, 85, 105)),
+    "software": ((234, 88, 12), (234, 88, 12)),
+    "browser": ((2, 132, 199), (2, 132, 199)),
     "wallpaper": ((2, 132, 199), (2, 132, 199)),
     "power": ((220, 38, 38), (220, 38, 38)),
     "user": ((37, 99, 235), (37, 99, 235)),
+    "documents": ((37, 99, 235), (37, 99, 235)),
+    "spreadsheet": ((22, 163, 74), (22, 163, 74)),
+    "calendar": ((220, 38, 38), (220, 38, 38)),
+    "contacts": ((124, 58, 237), (124, 58, 237)),
+    "music": ((219, 39, 119), (219, 39, 119)),
+    "pdfviewer": ((185, 28, 28), (185, 28, 28)),
+    "mail": ((2, 132, 199), (2, 132, 199)),
+    "backup": ((13, 148, 136), (13, 148, 136)),
 }
 
 
@@ -198,6 +208,23 @@ def symbol(name, d):
             d.rounded_rectangle(box(x - 3.5, y - 3.5, x + 3.5, y + 3.5), radius=s(2), fill=WHITE)
         d.ellipse(box(19, 19, 45, 45), fill=WHITE)
         d.ellipse(box(26, 26, 38, 38), fill=(51, 65, 85, 255))
+    elif name == "software":
+        outline = (124, 45, 18, 255)
+        d.polygon([(s(32), s(10)), (s(54), s(21)), (s(32), s(32)), (s(10), s(21))],
+                  fill=(251, 146, 60, 255), outline=outline, width=s(2))
+        d.polygon([(s(10), s(21)), (s(32), s(32)), (s(32), s(54)), (s(10), s(43))],
+                  fill=(234, 88, 12, 255), outline=outline, width=s(2))
+        d.polygon([(s(54), s(21)), (s(32), s(32)), (s(32), s(54)), (s(54), s(43))],
+                  fill=(14, 165, 233, 255), outline=(12, 74, 110, 255), width=s(2))
+        d.line([(s(21), s(15.5)), (s(43), s(26.5))], fill=WHITE, width=s(3))
+        d.line([(s(32), s(32)), (s(32), s(54))], fill=WHITE, width=s(2))
+    elif name == "browser":
+        outline = (12, 74, 110, 255)
+        d.ellipse(box(11, 11, 53, 53), fill=(56, 189, 248, 255), outline=outline, width=s(2))
+        d.ellipse(box(22, 11, 42, 53), outline=WHITE, width=s(2))
+        d.line([(s(11), s(32)), (s(53), s(32))], fill=WHITE, width=s(2))
+        d.arc(box(13, 18, 51, 46), start=20, end=160, fill=WHITE, width=s(2))
+        d.arc(box(13, 18, 51, 46), start=200, end=340, fill=WHITE, width=s(2))
     elif name == "wallpaper":
         draw_picture(d, 13, 16, 51, 48, (224, 242, 254, 255), (29, 78, 216, 255))
         d.rounded_rectangle(box(13, 16, 51, 48), radius=s(4), outline=WHITE, width=s(3))
@@ -209,13 +236,52 @@ def symbol(name, d):
         d.pieslice(box(15, 30, 49, 58), start=180, end=360, fill=WHITE)
         d.rectangle(box(15, 44, 49, 51), fill=WHITE)
 
+    elif name == "documents":
+        draw_page(d)
+        for i, width in enumerate((15, 17, 12)):
+            y = 28 + i * 7
+            d.rounded_rectangle(box(25, y, 25 + width, y + 3), radius=s(1.5), fill=WHITE)
+    elif name == "spreadsheet":
+        d.rounded_rectangle(box(13, 15, 51, 49), radius=s(3), fill=WHITE)
+        for x in (25, 38):
+            d.line([(s(x), s(15)), (s(x), s(49))], fill=(22, 163, 74, 255), width=s(2))
+        for y in (26, 37):
+            d.line([(s(13), s(y)), (s(51), s(y))], fill=(22, 163, 74, 255), width=s(2))
+    elif name == "calendar":
+        d.rounded_rectangle(box(13, 16, 51, 50), radius=s(4), fill=WHITE)
+        d.rectangle(box(13, 16, 51, 27), fill=(220, 38, 38, 255))
+        for x in (21, 32, 43):
+            for y in (34, 43):
+                d.ellipse(box(x - 2.5, y - 2.5, x + 2.5, y + 2.5), fill=(220, 38, 38, 255))
+    elif name == "contacts":
+        d.rounded_rectangle(box(17, 12, 49, 52), radius=s(4), fill=WHITE)
+        d.ellipse(box(27, 19, 39, 31), fill=(124, 58, 237, 255))
+        d.pieslice(box(22, 31, 44, 50), start=180, end=360, fill=(124, 58, 237, 255))
+    elif name == "music":
+        d.ellipse(box(16, 40, 30, 52), fill=WHITE)
+        d.ellipse(box(38, 36, 52, 48), fill=WHITE)
+        d.rectangle(box(27, 16, 31, 46), fill=WHITE)
+        d.rectangle(box(49, 12, 53, 42), fill=WHITE)
+        d.polygon([(s(27), s(16)), (s(53), s(12)), (s(53), s(21)), (s(27), s(25))], fill=WHITE)
+    elif name == "pdfviewer":
+        draw_page(d)
+        d.rounded_rectangle(box(20, 36, 46, 47), radius=s(2), fill=(185, 28, 28, 255))
+        d.text((s(24), s(37)), "PDF", font=font(int(s(8))), fill=WHITE)
+    elif name == "mail":
+        d.rounded_rectangle(box(10, 19, 54, 47), radius=s(4), fill=WHITE)
+        d.line([(s(12), s(21)), (s(32), s(36)), (s(52), s(21))], fill=(2, 132, 199, 255), width=s(3), joint="curve")
+    elif name == "backup":
+        d.arc(box(15, 15, 49, 49), start=40, end=330, fill=WHITE, width=s(6))
+        d.polygon([(s(48), s(12)), (s(55), s(27)), (s(40), s(26))], fill=WHITE)
+        d.ellipse(box(27, 27, 37, 37), fill=WHITE)
+
 
 def make_icon(name, top, bottom):
     size = ICON_SIZE * SS
     layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     ld = ImageDraw.Draw(layer)
     symbol(name, ld)
-    if name not in ("files", "notes", "tasks", "pong"):
+    if name not in ("files", "notes", "tasks", "pong", "software", "browser", "documents", "spreadsheet", "calendar", "contacts", "music", "pdfviewer", "mail", "backup"):
         pixels = layer.load()
         for y in range(size):
             for x in range(size):

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Sound and Power
+Comment=Volume, mixer test tone, shut down and restart
+Exec=/usr/apps/sound
+Icon=settings
+Type=Application
+Categories=System;Settings;

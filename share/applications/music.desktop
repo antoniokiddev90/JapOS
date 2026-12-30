@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Music
+Comment=Play WAV music from ~/Music
+Exec=/usr/apps/music
+Icon=music
+Type=Application
+Categories=AudioVideo;Audio;Player;

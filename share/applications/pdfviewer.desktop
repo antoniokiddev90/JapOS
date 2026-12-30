@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=PDF Viewer
+Comment=Read simple PDF documents
+Exec=/usr/apps/pdfviewer
+Icon=pdfviewer
+Type=Application
+Categories=Office;Viewer;

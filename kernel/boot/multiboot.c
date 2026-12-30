@@ -32,6 +32,8 @@ void multiboot_parse(uint32_t magic, uint64_t info_addr) {
                 (void)base;
                 entry += entry_size;
             }
+        } else if (tag->type == 14 || tag->type == 15) {
+            boot_info.rsdp_addr = addr + 8;
         } else if (tag->type == 8) {
             boot_info.fb_addr = *(uint64_t *)(addr + 8);
             boot_info.fb_pitch = *(uint32_t *)(addr + 16);

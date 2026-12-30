@@ -140,6 +140,7 @@ int ksnprintf(char *buf, size_t size, const char *fmt, ...) {
 }
 void panic(const char *msg) {
     cli();
+    smp_panic_halt_others();
     kprintf("\nKERNEL PANIC: %s\n", msg);
     for (;;) __asm__ volatile("hlt");
 }

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Contacts
+Comment=Keep names, email and phone numbers
+Exec=/usr/apps/contacts
+Icon=contacts
+Type=Application
+Categories=Office;ContactManagement;

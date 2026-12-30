@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Mail
+Comment=Read and send mail with POP3 and SMTP
+Exec=/usr/apps/mail
+Icon=mail
+Type=Application
+Categories=Network;Email;

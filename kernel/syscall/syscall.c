@@ -2,7 +2,7 @@
 #include "net.h"
 
 void syscall_init(void) {
-    kprintf("syscall: int 0x80 interface ready, 120 calls implemented\n");
+    kprintf("syscall: int 0x80 interface ready, 121 calls implemented\n");
 }
 static struct file *get_file(int fd) {
     if (fd < 0 || fd >= MAX_FDS) return NULL;
@@ -108,10 +108,47 @@ static int64_t sys_lseek(regs_t *regs) {
     int64_t base = regs->rdx == SEEK_SET ? 0 : regs->rdx == SEEK_CUR ? (int64_t)f->offset :
                    regs->rdx == SEEK_END ? (int64_t)f->inode->size : -1;
     if (base < 0) return -EINVAL;
+    if (offset > 0 && base > INT64_MAX - offset) return -EINVAL;
     int64_t next = base + offset;
     if (next < 0) return -EINVAL;
     f->offset = (uint64_t)next;
     return next;
+}
+#define PROT_READ_VALUE 1
+#define PROT_WRITE_VALUE 2
+#define PROT_EXEC_VALUE 4
+#define MAP_SHARED_VALUE 1
+#define MAP_PRIVATE_VALUE 2
+#define MAP_FIXED_VALUE 16
+#define MAP_ANONYMOUS_VALUE 32
+static int mmap_range_free(struct address_space *as, uint64_t base, uint64_t pages,
+                           uint64_t *occupied) {
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t page = base + i * PAGE_SIZE;
+        if (vmm_get_pte(as, page) & VMM_PRESENT) {
+            if (occupied) *occupied = page;
+            return 0;
+        }
+    }
+    return 1;
+}
+static uint64_t mmap_find_range(struct address_space *as, uint64_t pages) {
+    uint64_t starts[2];
+    starts[0] = as->mmap_next;
+    starts[1] = USER_MMAP_BASE;
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t base = starts[pass];
+        if (base < USER_MMAP_BASE) base = USER_MMAP_BASE;
+        base = (base + PAGE_SIZE - 1) & PAGE_MASK;
+        uint64_t limit = pass == 0 ? USER_STACK_LIMIT :
+                         (starts[0] < USER_STACK_LIMIT ? starts[0] : USER_STACK_LIMIT);
+        while (base <= limit && pages <= (limit - base) / PAGE_SIZE) {
+            uint64_t occupied = 0;
+            if (mmap_range_free(as, base, pages, &occupied)) return base;
+            base = occupied + PAGE_SIZE;
+        }
+    }
+    return 0;
 }
 static int64_t sys_mmap(regs_t *regs) {
     uint64_t addr = regs->rdi;
@@ -121,28 +158,66 @@ static int64_t sys_mmap(regs_t *regs) {
     int fd = (int)regs->r8;
     uint64_t offset = regs->r9;
     if (len == 0) return -EINVAL;
+    if (len > USER_STACK_LIMIT - USER_BASE) return -ENOMEM;
+    if (prot & ~(PROT_READ_VALUE | PROT_WRITE_VALUE | PROT_EXEC_VALUE)) return -EINVAL;
+    if ((flags & 3) != MAP_SHARED_VALUE && (flags & 3) != MAP_PRIVATE_VALUE)
+        return -EINVAL;
+    if (flags & ~(MAP_SHARED_VALUE | MAP_PRIVATE_VALUE | MAP_FIXED_VALUE |
+                  MAP_ANONYMOUS_VALUE)) return -EINVAL;
+    if (addr && (addr & (PAGE_SIZE - 1))) return -EINVAL;
     uint64_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
     struct address_space *as = current_task->as;
-    uint64_t base;
-    if (addr && (flags & 0x10)) base = addr & PAGE_MASK;
-    else if (addr) base = addr & PAGE_MASK;
-    else {
-        base = as->mmap_next;
-        as->mmap_next += pages * PAGE_SIZE + PAGE_SIZE;
-    }
-    if (base < USER_BASE || base + pages * PAGE_SIZE > USER_STACK_LIMIT) return -ENOMEM;
     struct file *f = NULL;
-    if (!(flags & 0x20)) {
+    if (!(flags & MAP_ANONYMOUS_VALUE)) {
         f = get_file(fd);
         if (!f) return -EBADF;
+        if ((int64_t)offset < 0) return -EINVAL;
+        if (memfd_is_file(f)) {
+            int result = memfd_validate_mmap(f, len, prot, flags, offset);
+            if (result != 0) return result;
+        } else if (!S_ISREG(f->inode->mode) && !S_ISCHR(f->inode->mode) &&
+                   !S_ISBLK(f->inode->mode)) {
+            return -ENODEV;
+        }
     }
+    uint64_t base = 0;
+    if (addr && (flags & MAP_FIXED_VALUE)) {
+        base = addr;
+        if (base < USER_BASE || base >= USER_STACK_LIMIT ||
+            pages > (USER_STACK_LIMIT - base) / PAGE_SIZE)
+            return -EINVAL;
+        for (uint64_t i = 0; i < pages; i++)
+            vmm_unmap(as, base + i * PAGE_SIZE);
+    } else if (addr && addr >= USER_BASE && addr < USER_STACK_LIMIT &&
+               pages <= (USER_STACK_LIMIT - addr) / PAGE_SIZE &&
+               mmap_range_free(as, addr, pages, NULL)) {
+        base = addr;
+    } else {
+        base = mmap_find_range(as, pages);
+        if (!base) return -ENOMEM;
+        uint64_t next = base + pages * PAGE_SIZE + PAGE_SIZE;
+        if (next > as->mmap_next && next <= USER_STACK_LIMIT)
+            as->mmap_next = next;
+    }
+    if (f && memfd_is_file(f)) {
+        int result = memfd_map(f, as, base, len, prot, flags, offset);
+        if (result != 0) return result;
+        return (int64_t)base;
+    }
+    uint64_t page_flags = VMM_PRESENT | VMM_USER;
+    if (prot & PROT_WRITE_VALUE) page_flags |= VMM_WRITE;
+    if (!(prot & PROT_EXEC_VALUE)) page_flags |= VMM_NX;
+    if ((flags & 3) == MAP_SHARED_VALUE) page_flags |= VMM_SHARED;
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t page = base + i * PAGE_SIZE;
-        if (vmm_translate(as, page)) vmm_unmap(as, page);
         uint64_t phys = pmm_alloc_page();
-        if (!phys) return -ENOMEM;
-        if (vmm_map(as, page, phys, VMM_PRESENT | VMM_WRITE | VMM_USER | VMM_NX) != 0) {
+        if (!phys) {
+            for (uint64_t j = 0; j < i; j++) vmm_unmap(as, base + j * PAGE_SIZE);
+            return -ENOMEM;
+        }
+        if (vmm_map(as, page, phys, page_flags) != 0) {
             pmm_free_page(phys);
+            for (uint64_t j = 0; j < i; j++) vmm_unmap(as, base + j * PAGE_SIZE);
             return -ENOMEM;
         }
         if (f && f->inode->ops && f->inode->ops->read) {
@@ -152,30 +227,45 @@ static int64_t sys_mmap(regs_t *regs) {
             f->offset = saved;
         }
     }
-    uint64_t page_flags = VMM_PRESENT | VMM_USER;
-    if (prot & 2) page_flags |= VMM_WRITE;
-    if (!(prot & 4)) page_flags |= VMM_NX;
-    for (uint64_t i = 0; i < pages; i++) vmm_set_flags(as, base + i * PAGE_SIZE, page_flags);
     return (int64_t)base;
 }
+static int user_range_valid(uint64_t base, uint64_t len, uint64_t *pages_out) {
+    if (len == 0 || (base & (PAGE_SIZE - 1))) return 0;
+    if (base < USER_BASE || base >= USER_STACK_TOP) return 0;
+    if (len > USER_STACK_TOP - base) return 0;
+    *pages_out = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+    return 1;
+}
 static int64_t sys_munmap(regs_t *regs) {
-    uint64_t base = regs->rdi & PAGE_MASK;
-    uint64_t pages = (regs->rsi + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (uint64_t i = 0; i < pages; i++) vmm_unmap(current_task->as, base + i * PAGE_SIZE);
+    uint64_t pages = 0;
+    if (!user_range_valid(regs->rdi, regs->rsi, &pages)) return -EINVAL;
+    for (uint64_t i = 0; i < pages; i++)
+        vmm_unmap(current_task->as, regs->rdi + i * PAGE_SIZE);
     return 0;
 }
 static int64_t sys_mprotect(regs_t *regs) {
-    uint64_t base = regs->rdi & PAGE_MASK;
-    uint64_t pages = (regs->rsi + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint64_t pages = 0;
     int prot = (int)regs->rdx;
+    if (!user_range_valid(regs->rdi, regs->rsi, &pages)) return -EINVAL;
+    if (prot & ~(PROT_READ_VALUE | PROT_WRITE_VALUE | PROT_EXEC_VALUE)) return -EINVAL;
     for (uint64_t i = 0; i < pages; i++) {
-        uint64_t pte = vmm_get_pte(current_task->as, base + i * PAGE_SIZE);
+        uint64_t pte = vmm_get_pte(current_task->as, regs->rdi + i * PAGE_SIZE);
         if (!(pte & VMM_PRESENT)) return -ENOMEM;
-        uint64_t flags = VMM_PRESENT | VMM_USER;
-        if ((prot & 2) && (pte & VMM_COW)) flags |= VMM_COW;
-        else if (prot & 2) flags |= VMM_WRITE;
-        if (!(prot & 4)) flags |= VMM_NX;
-        vmm_set_flags(current_task->as, base + i * PAGE_SIZE, flags);
+        if ((prot & PROT_EXEC_VALUE) && (pte & VMM_NOEXEC)) return -EACCES;
+    }
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t page = regs->rdi + i * PAGE_SIZE;
+        uint64_t pte = vmm_get_pte(current_task->as, page);
+        uint64_t flags = VMM_PRESENT | VMM_USER | (pte & (VMM_SHARED | VMM_NOEXEC));
+        if (!(prot & PROT_EXEC_VALUE)) flags |= VMM_NX;
+        if (prot & PROT_WRITE_VALUE) {
+            flags |= VMM_WANT_WRITE;
+            if ((pte & VMM_SHARED) || !(pte & VMM_COW)) flags |= VMM_WRITE;
+            else flags |= VMM_COW;
+        } else if (!(pte & VMM_SHARED) && (pte & VMM_COW)) {
+            flags |= VMM_COW;
+        }
+        vmm_set_flags(current_task->as, page, flags);
     }
     return 0;
 }
@@ -387,7 +477,7 @@ static int64_t sys_wait4(regs_t *regs) {
             if (pid < -1 && task->pgid != -pid) continue;
             has_child = 1;
             if (task->state == TASK_ZOMBIE) zombie = task;
-            if (task->state == TASK_STOPPED) stopped = task;
+            if (task->state == TASK_STOPPED && !task->stop_reported) stopped = task;
         }
         if (!has_child) return -ECHILD;
         if (zombie) {
@@ -406,7 +496,9 @@ static int64_t sys_wait4(regs_t *regs) {
             return child_pid;
         }
         if ((options & 2) && stopped) {
-            int status = (SIGSTOP << 8) | 0x7f;
+            int stop_sig = stopped->stop_signal ? stopped->stop_signal : SIGSTOP;
+            int status = (stop_sig << 8) | 0x7f;
+            stopped->stop_reported = 1;
             if (regs->rsi) copy_to_user((void *)regs->rsi, &status, sizeof(status));
             return stopped->pid;
         }
@@ -539,12 +631,18 @@ static int64_t sys_mount(regs_t *regs) {
     struct inode *root = NULL;
     if (strcmp(type, "proc") == 0 || strcmp(type, "procfs") == 0) root = procfs_create_root();
     else if (strcmp(type, "devfs") == 0) root = devfs_create_root();
-    else if (strcmp(type, "tmpfs") == 0 || strcmp(type, "ramfs") == 0) root = ramfs_create_root();
+    else if (strcmp(type, "tmpfs") == 0 || strcmp(type, "ramfs") == 0) {
+        root = ramfs_create_root();
+        if (root && strcmp(target, "/tmp") == 0) root->mode = S_IFDIR | 01777;
+    }
     else if (strcmp(type, "ext2") == 0) {
         const char *base = strrchr(source, '/');
-        struct blkdev *dev = blkdev_find(base ? base + 1 : source);
-        if (!dev) return -ENODEV;
-        root = ext2_mount(dev);
+        struct blkdev *dev = NULL;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        if (blkdev_resolve(base ? base + 1 : source, &dev, &offset, &size) != 0)
+            return -ENODEV;
+        root = ext2_mount_at(dev, offset, size);
         if (!root) return -EINVAL;
     } else return jmod_fs_mount(source, target, type);
     int result = vfs_mount(target, root, type, source);
@@ -945,10 +1043,16 @@ static int64_t sys_ipc_pair(regs_t *regs) {
     if (copy_to_user((void *)regs->rdi, fds, sizeof(fds)) != 0) return -EFAULT;
     return 0;
 }
-static int64_t sys_ipc_send(regs_t *regs) {
+static int64_t sys_ipc_send_common(regs_t *regs, int with_fd) {
     struct file *f = get_file((int)regs->rdi);
     if (!f) return -EBADF;
     if (!ipc_is_endpoint(f)) return -EINVAL;
+    struct file *passed = NULL;
+    if (with_fd) {
+        passed = get_file((int)regs->r8);
+        if (!passed) return -EBADF;
+        if (!memfd_is_file(passed)) return -EINVAL;
+    }
     if (regs->rdx > 16384) return -EMSGSIZE;
     uint8_t *buffer = kmalloc(regs->rdx ? regs->rdx : 1);
     if (!buffer) return -ENOMEM;
@@ -956,26 +1060,81 @@ static int64_t sys_ipc_send(regs_t *regs) {
         kfree(buffer);
         return -EFAULT;
     }
-    int result = ipc_send_message(f, buffer, regs->rdx, (int)regs->r10);
+    int result = ipc_send_message_fd(f, buffer, regs->rdx, (int)regs->r10, passed);
     kfree(buffer);
     return result;
 }
-static int64_t sys_ipc_recv(regs_t *regs) {
+static int64_t sys_ipc_send(regs_t *regs) {
+    return sys_ipc_send_common(regs, 0);
+}
+static int64_t sys_ipc_send_fd(regs_t *regs) {
+    return sys_ipc_send_common(regs, 1);
+}
+static int64_t sys_ipc_recv_common(regs_t *regs, int with_fd) {
     struct file *f = get_file((int)regs->rdi);
     if (!f) return -EBADF;
     if (!ipc_is_endpoint(f)) return -EINVAL;
+    void *out_fd_ptr = with_fd ? (void *)regs->r8 : NULL;
+    void *sender_ptr = with_fd ? (void *)regs->r9 : (void *)regs->r8;
     if (touch_user_write((void *)regs->rsi, regs->rdx) != 0) return -EFAULT;
-    uint8_t *buffer = kmalloc(regs->rdx ? regs->rdx : 1);
+    if (out_fd_ptr && touch_user_write(out_fd_ptr, sizeof(int)) != 0) return -EFAULT;
+    if (sender_ptr && touch_user_write(sender_ptr, sizeof(int)) != 0) return -EFAULT;
+    uint64_t capacity = regs->rdx > 16384 ? 16384 : regs->rdx;
+    uint8_t *buffer = kmalloc(capacity ? capacity : 1);
     if (!buffer) return -ENOMEM;
     int sender_pid = 0;
-    int result = ipc_recv_message(f, buffer, regs->rdx, (int)regs->r10, &sender_pid);
+    struct file *passed = NULL;
+    int result = ipc_recv_message_fd(f, buffer, regs->rdx, (int)regs->r10, &sender_pid,
+                                     &passed, with_fd && out_fd_ptr != NULL);
+    if (result < 0) {
+        if (passed) file_put(passed);
+        kfree(buffer);
+        return result;
+    }
+    int installed_fd = -1;
+    if (passed) {
+        installed_fd = alloc_fd(passed);
+        if (installed_fd < 0) {
+            file_put(passed);
+            kfree(buffer);
+            return -EMFILE;
+        }
+    }
+    int failed = 0;
     if (result > 0 && copy_to_user((void *)regs->rsi, buffer, (size_t)result) != 0)
-        result = -EFAULT;
-    if (result >= 0 && regs->r8 &&
-        copy_to_user((void *)regs->r8, &sender_pid, sizeof(sender_pid)) != 0)
-        result = -EFAULT;
+        failed = 1;
+    if (!failed && out_fd_ptr &&
+        copy_to_user(out_fd_ptr, &installed_fd, sizeof(installed_fd)) != 0)
+        failed = 1;
+    if (!failed && sender_ptr &&
+        copy_to_user(sender_ptr, &sender_pid, sizeof(sender_pid)) != 0)
+        failed = 1;
     kfree(buffer);
+    if (failed) {
+        if (installed_fd >= 0) {
+            current_task->fds[installed_fd] = NULL;
+            file_put(passed);
+        }
+        return -EFAULT;
+    }
     return result;
+}
+static int64_t sys_ipc_recv(regs_t *regs) {
+    return sys_ipc_recv_common(regs, 0);
+}
+static int64_t sys_ipc_recv_fd(regs_t *regs) {
+    return sys_ipc_recv_common(regs, 1);
+}
+static int64_t sys_memfd_create(regs_t *regs) {
+    char name[64];
+    int copied = strncpy_from_user(name, (const char *)regs->rdi, sizeof(name));
+    if (copied < 0) return copied;
+    struct file *f = NULL;
+    int result = memfd_create_file(name, (int)regs->rsi, &f);
+    if (result != 0) return result;
+    int fd = alloc_fd(f);
+    if (fd < 0) file_put(f);
+    return fd;
 }
 static int64_t sys_getgroups(regs_t *regs) {
     int capacity = (int)regs->rdi;
@@ -1078,8 +1237,8 @@ void syscall_dispatch(regs_t *regs) {
         memset(&uts, 0, sizeof(uts));
         strcpy(uts.sysname, "JapOS");
         strcpy(uts.nodename, "japos");
-        strcpy(uts.release, "1.0.0");
-        strcpy(uts.version, "JapOS 1.0 x86_64");
+        strcpy(uts.release, "1.5.0");
+        strcpy(uts.version, "JapOS 1.5 x86_64");
         strcpy(uts.machine, "x86_64");
         result = copy_to_user((void *)regs->rdi, &uts, sizeof(uts)) == 0 ? 0 : -EFAULT;
         break;
@@ -1244,7 +1403,7 @@ void syscall_dispatch(regs_t *regs) {
         result = copy_to_user((void *)regs->rsi, statfs_data, sizeof(statfs_data)) == 0 ? 0 : -EFAULT;
         break;
     }
-    case 162: result = 0; break;
+    case 162: power_sync_filesystems(); result = 0; break;
     case 155:
         if (current_task->euid != 0) result = -EPERM;
         else if (copy_path(path, (const char *)regs->rdi) < 0) result = -EFAULT;
@@ -1255,12 +1414,17 @@ void syscall_dispatch(regs_t *regs) {
         result = copy_path(path, (const char *)regs->rdi) < 0 ? -EFAULT : vfs_umount(path);
         break;
     case 169:
-        if (current_task->euid != 0) result = -EPERM;
-        else {
-            kprintf("system reboot requested\n");
-            outb(0x64, 0xfe);
-            result = 0;
-        }
+        if (current_task->euid != 0 && current_task->egid != VIDEO_GID) result = -EPERM;
+        else power_reboot_system();
+        break;
+    case 541:
+        if (regs->rdi == 0) result = power_capabilities();
+        else if (regs->rdi > 3) result = -EINVAL;
+        else if (current_task->euid != 0 && current_task->egid != VIDEO_GID)
+            result = -EPERM;
+        else if (regs->rdi == 1) power_off_system();
+        else if (regs->rdi == 2) power_halt_system();
+        else power_reboot_system();
         break;
     case 186: result = current_task->pid; break;
     case 228: result = sys_clock_gettime(regs); break;
@@ -1285,6 +1449,8 @@ void syscall_dispatch(regs_t *regs) {
         result = (int64_t)regs->rsi;
         break;
     }
+    case 319: result = sys_memfd_create(regs); break;
+    case 540: result = debug_syscall(regs); break;
     case 400: {
         uint64_t old_brk = current_task->as->brk;
         regs->rdi = old_brk + regs->rdi;
@@ -1298,6 +1464,8 @@ void syscall_dispatch(regs_t *regs) {
     case 503: result = sys_ipc_pair(regs); break;
     case 504: result = sys_ipc_send(regs); break;
     case 505: result = sys_ipc_recv(regs); break;
+    case 506: result = sys_ipc_send_fd(regs); break;
+    case 507: result = sys_ipc_recv_fd(regs); break;
     case 510: case 511: case 512: case 513: case 514: case 515: case 516:
     case 517: case 518: case 519: case 520: case 521: case 522: case 523:
     case 524: case 525: case 526: case 527: case 528: case 529: case 530:

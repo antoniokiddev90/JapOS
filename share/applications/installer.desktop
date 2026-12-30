@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Install JapOS
+Comment=Install JapOS to a disk
+Exec=/usr/apps/installer
+Icon=settings
+Type=Application
+Categories=System;

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Welcome
+Comment=Try JapOS, install JapOS or open a terminal
+Exec=/usr/apps/welcome
+Icon=start
+Type=Application
+Categories=System;

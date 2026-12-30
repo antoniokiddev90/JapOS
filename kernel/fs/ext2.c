@@ -2,6 +2,8 @@
 
 struct ext2_fs {
     struct blkdev *dev;
+    uint64_t offset;
+    uint64_t size;
     uint32_t block_size;
     uint32_t blocks_count;
     uint32_t inodes_count;
@@ -39,27 +41,27 @@ struct ext2_inode_raw {
 static const struct inode_ops ext2_ops;
 
 static int ext2_read_block(struct ext2_fs *fs, uint32_t block, void *buf) {
-    return blkdev_read(fs->dev, (uint64_t)block * fs->block_size, buf, fs->block_size);
+    return blkdev_read(fs->dev, fs->offset + (uint64_t)block * fs->block_size, buf, fs->block_size);
 }
 static int ext2_write_block(struct ext2_fs *fs, uint32_t block, const void *buf) {
-    return blkdev_write(fs->dev, (uint64_t)block * fs->block_size, buf, fs->block_size);
+    return blkdev_write(fs->dev, fs->offset + (uint64_t)block * fs->block_size, buf, fs->block_size);
 }
 static int ext2_read_group_desc(struct ext2_fs *fs, uint32_t group, uint8_t *desc) {
     uint64_t table = fs->block_size == 1024 ? 2048 : fs->block_size;
-    return blkdev_read(fs->dev, table + (uint64_t)group * 32, desc, 32);
+    return blkdev_read(fs->dev, fs->offset + table + (uint64_t)group * 32, desc, 32);
 }
 static int ext2_write_group_desc(struct ext2_fs *fs, uint32_t group, const uint8_t *desc) {
     uint64_t table = fs->block_size == 1024 ? 2048 : fs->block_size;
-    return blkdev_write(fs->dev, table + (uint64_t)group * 32, desc, 32);
+    return blkdev_write(fs->dev, fs->offset + table + (uint64_t)group * 32, desc, 32);
 }
 static void ext2_adjust_super(struct ext2_fs *fs, int free_blocks_delta, int free_inodes_delta) {
     uint8_t super[1024];
-    if (blkdev_read(fs->dev, 1024, super, sizeof(super)) != 0) return;
+    if (blkdev_read(fs->dev, fs->offset + 1024, super, sizeof(super)) != 0) return;
     uint32_t free_blocks = *(uint32_t *)(super + 12);
     uint32_t free_inodes = *(uint32_t *)(super + 16);
     *(uint32_t *)(super + 12) = free_blocks + free_blocks_delta;
     *(uint32_t *)(super + 16) = free_inodes + free_inodes_delta;
-    blkdev_write(fs->dev, 1024, super, sizeof(super));
+    blkdev_write(fs->dev, fs->offset + 1024, super, sizeof(super));
 }
 static int ext2_read_raw(struct ext2_fs *fs, uint32_t ino, struct ext2_inode_raw *raw) {
     if (ino == 0 || ino > fs->inodes_count) return -EINVAL;
@@ -68,7 +70,7 @@ static int ext2_read_raw(struct ext2_fs *fs, uint32_t ino, struct ext2_inode_raw
     uint8_t desc[32];
     if (ext2_read_group_desc(fs, group, desc) != 0) return -EIO;
     uint32_t table_block = *(uint32_t *)(desc + 8);
-    uint64_t offset = (uint64_t)table_block * fs->block_size + (uint64_t)index * fs->inode_size;
+    uint64_t offset = fs->offset + (uint64_t)table_block * fs->block_size + (uint64_t)index * fs->inode_size;
     memset(raw, 0, sizeof(*raw));
     return blkdev_read(fs->dev, offset, raw, sizeof(*raw) < fs->inode_size ? sizeof(*raw) : fs->inode_size);
 }
@@ -78,7 +80,7 @@ static int ext2_write_raw(struct ext2_fs *fs, uint32_t ino, const struct ext2_in
     uint8_t desc[32];
     if (ext2_read_group_desc(fs, group, desc) != 0) return -EIO;
     uint32_t table_block = *(uint32_t *)(desc + 8);
-    uint64_t offset = (uint64_t)table_block * fs->block_size + (uint64_t)index * fs->inode_size;
+    uint64_t offset = fs->offset + (uint64_t)table_block * fs->block_size + (uint64_t)index * fs->inode_size;
     return blkdev_write(fs->dev, offset, raw, sizeof(*raw) < fs->inode_size ? sizeof(*raw) : fs->inode_size);
 }
 static struct inode *ext2_make_inode(struct ext2_fs *fs, uint32_t ino) {
@@ -880,8 +882,11 @@ static const struct inode_ops ext2_ops = {
     .release = ext2_release
 };
 struct inode *ext2_mount(struct blkdev *dev) {
+    return ext2_mount_at(dev, 0, dev ? dev->sectors * dev->sector_size : 0);
+}
+struct inode *ext2_mount_at(struct blkdev *dev, uint64_t offset, uint64_t size) {
     uint8_t super[1024];
-    if (blkdev_read(dev, 1024, super, sizeof(super)) != 0) return NULL;
+    if (!dev || size < 2048 || blkdev_read(dev, offset + 1024, super, sizeof(super)) != 0) return NULL;
     if (*(uint16_t *)(super + 56) != 0xef53) return NULL;
     uint32_t blocks_count = *(uint32_t *)(super + 4);
     uint32_t first_data_block = *(uint32_t *)(super + 20);
@@ -893,6 +898,8 @@ struct inode *ext2_mount(struct blkdev *dev) {
     struct ext2_fs *fs = kmalloc(sizeof(*fs));
     memset(fs, 0, sizeof(*fs));
     fs->dev = dev;
+    fs->offset = offset;
+    fs->size = size;
     fs->inodes_count = *(uint32_t *)(super + 0);
     fs->blocks_count = blocks_count;
     fs->first_data_block = first_data_block;
@@ -902,6 +909,10 @@ struct inode *ext2_mount(struct blkdev *dev) {
     uint32_t rev = *(uint32_t *)(super + 76);
     fs->inode_size = rev >= 1 ? *(uint16_t *)(super + 88) : 128;
     if (fs->inode_size < 128) fs->inode_size = 128;
+    if ((uint64_t)fs->blocks_count * fs->block_size > size + fs->block_size) {
+        kfree(fs);
+        return NULL;
+    }
     fs->groups = (fs->blocks_count - fs->first_data_block + fs->blocks_per_group - 1) / fs->blocks_per_group;
     fs->refcount = 0;
     struct inode *root = ext2_make_inode(fs, 2);

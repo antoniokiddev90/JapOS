@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Browser
+Comment=Browse the web with QuickJS JavaScript
+Exec=/usr/bin/browser
+Icon=browser
+Type=Application
+Categories=Network;WebBrowser;

@@ -34,7 +34,7 @@ TINYGL_CFLAGS := $(USER_CFLAGS) -ffile-prefix-map=userland/tinygl= -Iuserland/ti
 DRIVER_SRC := $(wildcard userland/drivers/*.c)
 DRIVER_ELF := $(patsubst userland/drivers/%.c,build/drivers/%.elf,$(DRIVER_SRC))
 MODULES := $(patsubst userland/drivers/%.c,build/modules/%.jmod,$(DRIVER_SRC))
-SHARE_FILES := $(wildcard share/icons/* share/wallpapers/* share/applications/* etc/ui.conf)
+SHARE_FILES := $(wildcard share/icons/* share/wallpapers/* share/applications/* share/browser/* docs/handbook/*.md etc/ui.conf etc/japos.conf)
 USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/ui build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN) $(APP_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
 LIBC_HEADERS := $(shell find userland/libc/include -name '*.h')
@@ -216,7 +216,7 @@ build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(L
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) build/libTinyGL.a build/libjmod.a $(MODULES) $(TINYGL_HEADERS) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) build/libTinyGL.a build/libjmod.a $(MODULES) $(TINYGL_HEADERS) mkinitrd.sh $(wildcard etc/japos.conf) etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

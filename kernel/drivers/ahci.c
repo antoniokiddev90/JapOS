@@ -75,9 +75,9 @@ static int ahci_command(struct ahci_port *port, uint8_t command, uint64_t lba, u
     prdt[0] = (uint32_t)port->bounce;
     prdt[1] = (uint32_t)(port->bounce >> 32);
     prdt[2] = 0;
-    prdt[3] = ((uint32_t)count * 512 - 1) | 0x80000000U;
+    prdt[3] = count ? (((uint32_t)count * 512 - 1) | 0x80000000U) : 0;
     uint32_t *header = (uint32_t *)(port->cmd_list + (uint64_t)slot * 32);
-    header[0] = 5 | (write ? (1U << 6) : 0) | (1U << 16);
+    header[0] = 5 | (write ? (1U << 6) : 0) | ((count ? 1U : 0U) << 16);
     header[1] = 0;
     header[2] = (uint32_t)port->cmd_table;
     header[3] = (uint32_t)(port->cmd_table >> 32);
@@ -124,6 +124,12 @@ static int ahci_write_sectors(struct blkdev *dev, uint64_t lba, uint32_t count, 
         count -= chunk;
     }
     return 0;
+}
+static int ahci_flush(struct blkdev *dev) {
+    struct ahci_port *port = dev->private;
+    int result = ahci_command(port, 0xea, 0, 0, 0);
+    if (result != 0) result = ahci_command(port, 0xe7, 0, 0, 0);
+    return result;
 }
 void ahci_init(void) {
     for (int bus = 0; bus < 256; bus++) {
@@ -181,6 +187,7 @@ void ahci_init(void) {
                 dev->sector_size = 512;
                 dev->read_sectors = ahci_read_sectors;
                 dev->write_sectors = ahci_write_sectors;
+                dev->flush = ahci_flush;
                 dev->private = port;
                 blkdev_register(dev);
             }

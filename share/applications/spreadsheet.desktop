@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Spreadsheet
+Comment=Calculate with cells and formulas
+Exec=/usr/apps/spreadsheet
+Icon=spreadsheet
+Type=Application
+Categories=Office;Spreadsheet;

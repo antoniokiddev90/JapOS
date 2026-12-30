@@ -17,10 +17,12 @@
 #define MAX_GROUPS 16
 #define VIDEO_GID 44
 #define MAX_TASKS 256
+#define MAX_CPUS 16
 #define SIG_COUNT 32
 #define SIGINT 2
 #define SIGQUIT 3
 #define SIGILL 4
+#define SIGTRAP 5
 #define SIGABRT 6
 #define SIGFPE 8
 #define SIGKILL 9
@@ -53,6 +55,7 @@
 #define EINVAL 22
 #define ENFILE 23
 #define EMFILE 24
+#define EFBIG 27
 #define ENOSPC 28
 #define ESPIPE 29
 #define EROFS 30
@@ -415,8 +418,10 @@ int ksnprintf(char *buf, size_t size, const char *fmt, ...);
 void panic(const char *msg) __attribute__((noreturn));
 
 void gdt_init(void);
+void gdt_init_cpu(int cpu_id);
 void tss_set_rsp0(uint64_t rsp);
 void idt_init(void);
+void idt_load_cpu(void);
 void pic_init(void);
 void pic_eoi(uint8_t irq);
 void pic_unmask(uint8_t irq);
@@ -439,13 +444,25 @@ int mouse_read(void *buf, size_t len, int nonblock);
 int mouse_poll_ready(void);
 int mouse_present(void);
 struct file;
+struct address_space;
 int ipc_create_service(const char *name, int flags, struct file **out);
 int ipc_connect_service(const char *name, int flags, struct file **out);
 int ipc_accept_connection(struct file *listen_file, int flags, struct file **out);
 int ipc_create_pair(int flags, struct file **first, struct file **second);
 int ipc_send_message(struct file *f, const void *buf, size_t len, int flags);
+int ipc_send_message_fd(struct file *f, const void *buf, size_t len, int flags,
+                        struct file *passed);
 int ipc_recv_message(struct file *f, void *buf, size_t len, int flags, int *sender_pid);
+int ipc_recv_message_fd(struct file *f, void *buf, size_t len, int flags, int *sender_pid,
+                        struct file **passed_out, int want_fd);
 int ipc_is_endpoint(struct file *f);
+#define MFD_CLOEXEC 1
+#define MEMFD_MAX_SIZE (32ULL * 1024ULL * 1024ULL)
+int memfd_create_file(const char *name, int flags, struct file **out);
+int memfd_is_file(struct file *f);
+int memfd_validate_mmap(struct file *f, uint64_t len, int prot, int flags, uint64_t offset);
+int memfd_map(struct file *f, struct address_space *as, uint64_t base, uint64_t len,
+              int prot, int flags, uint64_t offset);
 void ipc_format_proc(char *buf, size_t size);
 void serial_irq(void);
 void interrupt_dispatch(regs_t *regs);
@@ -465,6 +482,7 @@ struct multiboot_info {
     uint64_t initrd_end;
     char cmdline[256];
     uint64_t mem_total_kb;
+    uint64_t rsdp_addr;
 };
 extern struct multiboot_info boot_info;
 void multiboot_parse(uint32_t magic, uint64_t info_addr);
@@ -482,7 +500,10 @@ uint64_t pmm_used_pages(void);
 #define VMM_PRESENT 0x001ULL
 #define VMM_WRITE 0x002ULL
 #define VMM_USER 0x004ULL
+#define VMM_WANT_WRITE 0x100ULL
 #define VMM_COW 0x200ULL
+#define VMM_SHARED 0x400ULL
+#define VMM_NOEXEC 0x800ULL
 #define VMM_NX 0x8000000000000000ULL
 struct address_space {
     uint64_t pml4_phys;
@@ -504,6 +525,7 @@ uint64_t vmm_get_pte(struct address_space *as, uint64_t virt);
 int vmm_set_flags(struct address_space *as, uint64_t virt, uint64_t flags);
 int vmm_handle_cow(struct address_space *as, uint64_t virt);
 void vmm_switch(struct address_space *as);
+int vmm_map_mmio(uint64_t phys);
 
 void heap_init(void);
 void *kmalloc(size_t size);
@@ -522,6 +544,7 @@ struct blkdev {
     uint32_t sector_size;
     int (*read_sectors)(struct blkdev *dev, uint64_t lba, uint32_t count, void *buf);
     int (*write_sectors)(struct blkdev *dev, uint64_t lba, uint32_t count, const void *buf);
+    int (*flush)(struct blkdev *dev);
     void *private;
     struct blkdev *next;
 };
@@ -529,8 +552,16 @@ void blkdev_register(struct blkdev *dev);
 void blkdev_unregister(struct blkdev *dev);
 struct blkdev *blkdev_find(const char *name);
 struct blkdev *blkdev_first(void);
+int blkdev_partition(struct blkdev *dev, int number, uint64_t *offset, uint64_t *size);
+int blkdev_resolve(const char *name, struct blkdev **dev, uint64_t *offset, uint64_t *size);
 int blkdev_read(struct blkdev *dev, uint64_t offset, void *buf, size_t len);
 int blkdev_write(struct blkdev *dev, uint64_t offset, const void *buf, size_t len);
+void blkdev_sync_all(void);
+void power_sync_filesystems(void);
+int power_capabilities(void);
+void power_off_system(void) __attribute__((noreturn));
+void power_halt_system(void) __attribute__((noreturn));
+void power_reboot_system(void) __attribute__((noreturn));
 void pci_init(void);
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t value);
@@ -616,6 +647,7 @@ int virtio_gpu_present(void);
 int gpu_ioctl(struct file *f, uint64_t request, void *arg);
 void gpu_format_proc(char *buf, size_t size);
 struct inode *ext2_mount(struct blkdev *dev);
+struct inode *ext2_mount_at(struct blkdev *dev, uint64_t offset, uint64_t size);
 int ext2_umount(struct inode *root);
 void vfs_list_mounts(char *buf, size_t size);
 uint64_t vfs_mount_count(void);
@@ -657,15 +689,79 @@ struct task {
     uint64_t user_rip;
     uint64_t user_rsp;
     regs_t fork_regs;
+    int tracer_pid;
+    int stop_signal;
+    int stop_reported;
+    regs_t *debug_regs;
     int is_user;
+    int cpu;
+    int last_cpu;
+    int bkl_depth;
+    uint64_t cpu_ticks;
     int alarm_tick_set;
     uint64_t alarm_at;
     __attribute__((aligned(16))) uint8_t fxstate[512];
     struct task *next;
 };
-extern struct task *current_task;
 extern struct task *task_list;
-extern volatile int need_resched;
+struct cpu_info {
+    struct cpu_info *self;
+    struct task *current;
+    volatile int need_resched;
+    int cpu_id;
+    uint32_t apic_id;
+    volatile int online;
+    volatile int idle_waiting;
+    struct task *idle;
+    uint64_t ticks;
+    uint64_t user_ticks;
+    uint64_t kernel_ticks;
+    uint64_t idle_ticks;
+    uint64_t resched_ipis;
+    uint64_t timer_irqs;
+    uint64_t shootdowns;
+    uint64_t bkl_spins;
+};
+extern struct cpu_info cpus[MAX_CPUS];
+extern int cpu_count;
+extern volatile int cpus_online;
+static inline struct cpu_info *smp_this_cpu(void) {
+    struct cpu_info *cpu;
+    __asm__ volatile("mov %%gs:0, %0" : "=r"(cpu));
+    return cpu;
+}
+static inline struct task **smp_current_slot(void) {
+    return &smp_this_cpu()->current;
+}
+static inline volatile int *smp_need_resched_slot(void) {
+    return &smp_this_cpu()->need_resched;
+}
+#define current_task (*smp_current_slot())
+#define need_resched (*smp_need_resched_slot())
+static inline int smp_cpu_id(void) {
+    return smp_this_cpu()->cpu_id;
+}
+void smp_early_init(void);
+void smp_discover(void);
+void smp_init(void);
+void smp_ap_entry(int cpu_id) __attribute__((noreturn));
+void bkl_acquire(void);
+void bkl_release(void);
+void bkl_transfer(struct task *next);
+int bkl_held_by_current(void);
+void smp_kick_idle_if_needed(void);
+void smp_tlb_shootdown(void);
+void smp_tlb_ipi_handler(void);
+void smp_panic_ipi_handler(void) __attribute__((noreturn));
+void smp_spurious_handler(void);
+void smp_timer_tick(regs_t *regs);
+void smp_resched_ipi(void);
+void smp_account_tick(regs_t *regs);
+void smp_lapic_timer_set_masked(int masked);
+void smp_panic_halt_others(void);
+void smp_format_proc(char *buf, size_t size);
+int sched_ready_count(void);
+void idle_loop(void) __attribute__((noreturn));
 void sched_init(void);
 struct task *task_create_kernel(const char *name, void (*func)(void *), void *arg, int priority);
 struct task *task_create_user(const char *name, struct address_space *as, uint64_t rip, uint64_t rsp);
@@ -694,6 +790,7 @@ int user_ptr_valid(const void *ptr, size_t n, int write);
 void syscall_init(void);
 int64_t jmod_syscall(uint64_t number, regs_t *regs);
 void jmod_irq_notify(uint8_t irq);
+void jmod_irq_tick(void);
 void jmod_task_exit(struct task *task);
 void jmod_format_proc(char *buf, size_t size);
 int jmod_custom_read(const char *name, void *buf, size_t len, int nonblock);
@@ -704,6 +801,27 @@ int jmod_custom_list(int index, char *name, size_t size);
 int jmod_fs_mount(const char *source, const char *target, const char *type);
 int jmod_display_present(uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void *pixels, uint32_t pitch);
 void syscall_dispatch(regs_t *regs);
+#define JDBG_TRACEME 0
+#define JDBG_ATTACH 1
+#define JDBG_DETACH 2
+#define JDBG_CONT 3
+#define JDBG_STEP 4
+#define JDBG_GETREGS 5
+#define JDBG_SETREGS 6
+#define JDBG_PEEK 7
+#define JDBG_POKE 8
+#define JDBG_KILL 9
+#define JDBG_WAIT 10
+struct jdbg_regs {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rip, rflags;
+};
+int debug_is_traced(struct task *task);
+void debug_stop(regs_t *regs, int sig);
+int debug_handle_trap(regs_t *regs);
+void debug_exec_stop(regs_t *regs);
+int64_t debug_syscall(regs_t *regs);
 void irq_dispatch(regs_t *regs);
 void exception_dispatch(regs_t *regs);
 

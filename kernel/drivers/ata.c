@@ -66,6 +66,18 @@ static int ata_read_sectors(struct blkdev *dev, uint64_t lba, uint32_t count, vo
 static int ata_write_sectors(struct blkdev *dev, uint64_t lba, uint32_t count, const void *buf) {
     return ata_transfer(dev, lba, count, (void *)buf, 1);
 }
+static int ata_flush(struct blkdev *blk) {
+    struct ata_device *dev = blk->private;
+    if (ata_wait_bsy(dev) != 0) return -EIO;
+    outb(dev->base + 6, 0x40 | (dev->slave << 4));
+    ata_delay(dev);
+    outb(dev->base + 7, 0xea);
+    if (ata_wait_bsy(dev) != 0) {
+        outb(dev->base + 7, 0xe7);
+        return ata_wait_bsy(dev);
+    }
+    return 0;
+}
 static void ata_probe(uint16_t base, uint16_t control, int slave) {
     struct ata_device *dev = kmalloc(sizeof(*dev));
     dev->base = base;
@@ -120,6 +132,7 @@ static void ata_probe(uint16_t base, uint16_t control, int slave) {
     blk->sector_size = 512;
     blk->read_sectors = ata_read_sectors;
     blk->write_sectors = ata_write_sectors;
+    blk->flush = ata_flush;
     blk->private = dev;
     blkdev_register(blk);
 }

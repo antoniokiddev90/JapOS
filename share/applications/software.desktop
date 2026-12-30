@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Software
+Comment=Install, remove and upgrade JapOS packages
+Exec=/usr/apps/software
+Icon=software
+Type=Application
+Categories=System;PackageManager;

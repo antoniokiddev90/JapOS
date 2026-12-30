@@ -60,6 +60,10 @@ ISR_NOERR i
 %assign i i + 1
 %endrep
 ISR_NOERR 128
+ISR_NOERR 240
+ISR_NOERR 241
+ISR_NOERR 242
+ISR_NOERR 243
 global isr_spurious
 isr_spurious:
     push qword 0
@@ -67,6 +71,10 @@ isr_spurious:
     jmp isr_common
 
 isr_common:
+    test byte [rsp + 24], 3
+    jz .no_swapgs_entry
+    swapgs
+.no_swapgs_entry:
     push rax
     push rbx
     push rcx
@@ -100,6 +108,10 @@ isr_restore:
     pop rcx
     pop rbx
     pop rax
+    test byte [rsp + 24], 3
+    jz .no_swapgs_exit
+    swapgs
+.no_swapgs_exit:
     add rsp, 16
     iretq
 
@@ -108,6 +120,7 @@ return_to_user:
     jmp isr_restore
 
 enter_user:
+    swapgs
     mov ax, 0x23
     mov ds, ax
     mov es, ax
@@ -167,6 +180,13 @@ isr_stub_table:
     dq isr_spurious
 %endrep
     dq isr128
-%rep 127
+%rep 111
+    dq isr_spurious
+%endrep
+    dq isr240
+    dq isr241
+    dq isr242
+    dq isr243
+%rep 12
     dq isr_spurious
 %endrep

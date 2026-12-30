@@ -271,9 +271,13 @@ service (`usb-uhci`, `usb-ehci`, `usb-xhci`); the protocol is defined
 in `userland/drivers/usb_ipc.h`. `usb-storage` connects to the first
 controller with a device, speaks BOT/SCSI (INQUIRY, READ CAPACITY,
 READ10/WRITE10, SYNCHRONIZE CACHE) and registers `/dev/usb0`, so
-`modctl load usb-storage` alone brings up a pendrive. There is no
-hub or hotplug support: the device must be present when the
-controller loads, one BOT device and LUN 0 per controller. The USB
+`modctl load usb-storage` alone brings up a pendrive. There is no hub support. Hotplug is supported as described below; the
+device no longer has to be present when the
+controller loads. UHCI, EHCI, and xHCI now watch ports for hotplug:
+one BOT device and one HID boot keyboard per controller can be removed
+and reinserted without restarting, with generation checks so stale
+requests cannot reach a replacement device. See `docs/usb-hotplug.md`.
+The USB
 IPC also carries a HID boot keyboard per controller
 (`QUERY_HID`/`CONTROL_HID`/`INTERRUPT_IN`), and the host serve loop
 accepts several clients, so `usb-storage` and `usb-hid-keyboard`
@@ -323,6 +327,7 @@ Disk modules register one disk each and the kernel forwards one
 sector per request. DMA is capped at 4 MiB per module and MMIO BARs
 must be below 4 GiB. Display present is synchronous in 4 KiB tiles
 at a fixed 1024x768 mode. One BOT and one HID device per USB
-controller, with no hub or hotplug support.
+controller, with no hub support. Removing a mounted pendrive makes
+further filesystem I/O fail with `ENODEV`; unmount before replugging.
 There is no module signing; root loading a module is the trust
 decision, and the SHA-256 protects integrity of the file, not origin.

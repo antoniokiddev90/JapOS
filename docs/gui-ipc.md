@@ -2,8 +2,10 @@
 
 Graphical apps talk to the window manager (the `ui` command) over a named
 IPC service. The app connects to the service named `ui`, creates one or
-more windows, draws into a retained canvas, declares simple widgets, and
-receives mouse, keyboard and widget events. Apps should use the public
+more windows, draws into a retained canvas, declares simple widgets,
+receives mouse, keyboard and widget events, and can post notifications,
+use the shared clipboard and start drag-and-drop transfers. Apps should
+use the public
 `libgui` API in `<gui.h>`; the wire protocol below is what `libgui` and
 the window manager speak, and is documented for anyone implementing
 another client or working on the window manager itself.
@@ -78,7 +80,10 @@ Rules:
 - Except for `GUI_IMAGE_DATA`, every message is exactly
   `sizeof(struct gui_msg)` bytes.
 - `text` is UTF-8, truncated to 127 bytes; control characters are shown
-  as spaces, so all text is a single line.
+  as spaces, so all text is a single line. The one exception is
+  `GUI_NOTIFY`, where the first `\n` separates title from body (below).
+  Clipboard and drag payloads never travel in `text`; they travel in a
+  memfd passed with the message.
 - Colors are `0xAARRGGBB`. Alpha 255 is opaque, 1..254 blends with the
   canvas, and alpha 0 in a drawing color is treated as opaque (the
   exception is `GUI_ROUND_RECT` border color 0, which means no border,
@@ -116,6 +121,12 @@ Rules:
 | `GUI_IMAGE_DATA` | 18 | `window`, `a` = byte offset, `b` = bytes in this chunk, then `b` RGBA bytes |
 | `GUI_BATCH` | 19 | `a` = record count (1..64), then that many `gui_msg` records |
 | `GUI_SYNC` | 20 | no fields; WM answers `GUI_SYNC_ACK` after presenting |
+| `GUI_SURFACE_ATTACH` | 21 | `window`, `a,b` = content w,h, `c` = stride in pixels (= w), `d` = w*h*4 bytes, `e` = 0 (XRGB8888); sent with `ipc_send_fd`, passing a memfd of exactly `d` bytes |
+| `GUI_PRESENT_RECT` | 22 | `window`, `a,b` = x,y, `c,d` = w,h content rectangle to repaint |
+| `GUI_NOTIFY` | 23 | `window` = 0, `a` = urgency (`GUI_NOTIFY_LOW` 0, `GUI_NOTIFY_NORMAL` 1, `GUI_NOTIFY_CRITICAL` 2), `b` = suggested timeout in ms (libgui sends `GUI_NOTIFY_TIMEOUT_MS` = 5000), `text` = `title\nbody` truncated to 127 bytes |
+| `GUI_CLIPBOARD_SET` | 24 | `window` = 0, `a` = format, `b` = payload bytes; sent with `ipc_send_fd`, passing a memfd of exactly `b` bytes |
+| `GUI_CLIPBOARD_GET` | 25 | `window` = 0, `a` = format; WM answers `GUI_CLIPBOARD_DATA` |
+| `GUI_DRAG_START` | 26 | `window` = source window, `a` = format, `b` = payload bytes, `c` = action (`GUI_DRAG_COPY` 1 or `GUI_DRAG_MOVE` 2), `text` = drag label; sent with `ipc_send_fd`, passing a memfd of exactly `b` bytes |
 
 The icon name is a basename: the WM loads `/usr/share/icons/<name>.png`
 (for example `notes`, `files`, `term`, `snake`) and falls back to a
@@ -133,11 +144,79 @@ Drawing goes into a retained per-window canvas: it survives the window
 being covered, moved or minimized, and there is no expose/redraw event.
 Widgets are composited above the canvas. Drawing commands only change
 the canvas; send `GUI_PRESENT` after a batch to make the WM repaint the
-window content. The WM tracks the bounding box of drawing commands
-since the last present per window, so present repaints only the damaged
-rectangle, not the whole content. Widget changes repaint their own
-old and new rectangles, but calling present after them is harmless and
-keeps the pattern simple.
+window content. The WM tracks up to 16 damage rectangles per window
+since the last present: a new rectangle merges with an existing one
+only when the union inflates the total area by at most 25%, otherwise
+it stays a separate region until the 16-region ceiling forces a merge
+into the cheapest region. Present invalidates each region separately,
+and screen-level dirty rectangles follow the same merge rule, so two
+small changes at opposite corners no longer repaint everything between
+them. Composition skips the taskbar, menu, toast and windows that do
+not intersect a dirty rectangle; a dirty rectangle fully inside one
+window's content, with no widget, frame, menu, toast or taskbar
+overlap and nothing above it, is copied straight from the canvas to
+the backbuffer, and window shadow/frame/title are only drawn when the
+dirty rectangle touches the frame or the visible shadow. Widget
+changes repaint their own old and new rectangles, but calling present
+after them is harmless and keeps the pattern simple.
+
+Shared surface: a client may attach a memfd as the window canvas with
+`GUI_SURFACE_ATTACH` (see `gui_window_pixels` below). The WM checks
+the message fields against the window content size, `fstat`s the
+received fd and requires exactly `w*h*4` bytes, then `mmap`s it
+`MAP_SHARED`, copies the current canvas into it so nothing already
+drawn is lost, and uses it as the canvas from then on: primitive
+commands, image chunks and composition all read and write the shared
+pixels. It answers `GUI_SURFACE_ACK` either way; a failed attach
+(wrong size, bad fd, `mmap` failure) keeps the previous canvas and
+never drops the client. Re-attaching replaces the previous surface the
+same way. The WM `munmap`s and closes its fd when the window is
+destroyed, replaced or the client disconnects. Client-to-WM, only
+`GUI_SURFACE_ATTACH`, `GUI_CLIPBOARD_SET` and `GUI_DRAG_START` may
+carry an fd; none of them can appear inside `GUI_BATCH`, and an fd
+attached to any other client message drops the connection, as does a
+missing fd on one of those three. WM-to-client, only a successful
+`GUI_CLIPBOARD_DATA` and `GUI_EVENT_DROP` may carry an fd; libgui
+closes an fd attached to any other message and otherwise handles that
+message exactly as it did before these types existed (known messages
+are processed, unknown or unsolicited ones are ignored), so a stray fd
+never leaks and never kills the client. `GUI_PRESENT_RECT` may be batched like `GUI_PRESENT`; it
+adds its rectangle to the window damage regions and then presents all
+pending regions, so primitive damage queued before it is repainted
+too. The WM event loop sleeps in `poll` until the next timer (clock
+minute, caret blink, toast expiry, close deadline, pending Escape,
+launch pipes) instead of waking every 50 ms, with mouse-move
+coalescing and hover invalidation only on actual hover changes.
+
+Clipboard and drag payloads share two formats: `GUI_CLIPBOARD_TEXT`
+(1) is UTF-8 text, which may contain newlines and tabs, and
+`GUI_CLIPBOARD_FILES` (2) is one path per line, lines separated by a
+single `\n` with no empty lines and no trailing newline on the wire
+(paths are stored as given; absolute paths are the convention). A
+payload is at most 1 MiB (`GUI_CLIPBOARD_MAX_BYTES` /
+`GUI_DRAG_MAX_BYTES`, both 1048576) and contains no NUL byte; the
+memfd size must equal the announced byte count exactly. The WM keeps
+a single clipboard payload: `GUI_CLIPBOARD_SET` takes over the memfd
+and replaces whatever was copied before, in either format (a
+zero-byte payload is stored as empty and reads back as an empty
+string), and `GUI_CLIPBOARD_GET` for the other format then fails with
+`ENOENT` until something is copied in that format.
+`GUI_NOTIFY` has no reply: the WM splits `text` at the first `\n` into
+title and body (no `\n` means title only), and how urgency and the
+suggested timeout map to presentation is the WM's choice.
+`GUI_DRAG_START` begins a drag from the source window with the given
+label for the drag preview; the WM owns the pointer until the drop or
+a cancel (for example Escape, releasing outside any window, or the
+source disconnecting), then reports the outcome as below. A second
+`GUI_DRAG_START` while a drag is active cancels the previous drag
+first (its source gets `GUI_EVENT_DRAG_DONE` with `a` = 0). An
+out-of-range format or action, an oversized payload, or a memfd whose
+`fstat` size
+differs from the announced count is a protocol error and drops the
+client, like other malformed messages. These three messages and
+`GUI_CLIPBOARD_GET` are never batched: libgui flushes any queued batch
+first, so ordering against drawing is preserved, then sends them
+directly.
 
 libgui batches drawing, widget, title, icon and present records into
 one `GUI_BATCH` IPC message of up to 64 records automatically. The
@@ -148,8 +227,8 @@ therefore reports argument errors immediately, while a transport error
 can surface at the next flush instead. `gui_begin_batch` /
 `gui_end_batch` nest: inside an explicit batch, `gui_present` queues
 the present record without flushing, so several windows can be drawn
-and presented in one IPC message. Handshake, image and sync messages
-are never batched. The WM validates the whole batch shape and each
+and presented in one IPC message. Handshake, image, sync, notify,
+clipboard and drag messages are never batched. The WM validates the whole batch shape and each
 record with the same rules as single messages; a malformed record
 drops the connection, exactly as a malformed single message does.
 
@@ -162,7 +241,12 @@ clamped to at least 16x16 and at most the content size; a label is one
 16-pixel line sized to its text. Widget ids are chosen by the app,
 must be >= 0 and unique within the window.
 
-Images: `GUI_IMAGE_BEGIN` announces an RGBA image (byte order R,G,B,A
+Images: when the shared surface is available, `gui_draw_image_rgba`
+copies only the part of the image clipped to the window content
+straight into the shared pixels (converting RGBA to XRGB with the same
+alpha blending the WM applies) and sends `GUI_PRESENT_RECT`, with no
+pixel bytes on the IPC channel at all. Without a surface it falls
+back to the chunk protocol: `GUI_IMAGE_BEGIN` announces an RGBA image (byte order R,G,B,A
 per pixel, row-major, no padding), then `GUI_IMAGE_DATA` messages carry
 the pixels in order, at most 16212 bytes each; the chunk length is the
 message size minus the header, and `a`/`b` repeat the offset and length
@@ -186,6 +270,10 @@ on that window.
 | `GUI_EVENT_CLOSE` | 107 | `window` |
 | `GUI_EVENT_FOCUS` | 108 | `window`, `a` = 1 focused, 0 unfocused |
 | `GUI_SYNC_ACK` | 110 | answer to `GUI_SYNC`, sent after the WM presents |
+| `GUI_SURFACE_ACK` | 111 | answer to `GUI_SURFACE_ATTACH`: `window`, `a` = 0 attached or -1 failed, `b` = errno when failed, `c,d` = content w,h |
+| `GUI_CLIPBOARD_DATA` | 112 | answer to `GUI_CLIPBOARD_GET`: `window` = 0; on success `a` = format, `b` = payload bytes, sent with `ipc_send_fd` passing a memfd of exactly `b` bytes; on failure `a` = -1, `b` = errno, no fd |
+| `GUI_EVENT_DROP` | 113 | `window` = destination window, `a` = format, `b` = payload bytes, `c` = action requested at drag start, `d,e` = content x,y of the drop, `text` empty; sent with `ipc_send_fd`, passing a memfd of exactly `b` bytes |
+| `GUI_EVENT_DRAG_DONE` | 114 | `window` = source window, `a` = 1 if the drop was accepted, 0 if cancelled or rejected, `b` = action requested at drag start |
 
 Mouse: `c` is a button bitmask (`GUI_MOUSE_LEFT` 1, `GUI_MOUSE_RIGHT`
 2, `GUI_MOUSE_MIDDLE` 4), `d` is wheel steps (positive up), and `e` is
@@ -221,6 +309,27 @@ window itself after about 1.5 seconds. Closing the IPC connection, for
 any reason including process exit, destroys all of the client's
 windows.
 
+Clipboard and drag replies: `GUI_CLIPBOARD_DATA` is the only answer to
+`GUI_CLIPBOARD_GET`; when the requested format has never been set (or
+is otherwise unavailable) the WM answers the failure form with an
+errno in `b` (`ENOENT` is the convention for "nothing copied in that
+format") instead of dropping the client. libgui waits up to 5 seconds
+for it, queueing normal events that arrive meanwhile exactly as
+`gui_sync` and the surface attach wait do; there is no request id, so
+an unsolicited or late `GUI_CLIPBOARD_DATA` is discarded (fd closed)
+by the next poll or wait instead of being delivered as an event. A
+drop delivers the payload to the destination window's client as
+`GUI_EVENT_DROP` and the outcome to the source client as
+`GUI_EVENT_DRAG_DONE`, both carrying the action requested at drag
+start, and the source must only delete moved files when
+`GUI_EVENT_DRAG_DONE` reports accepted with `b == GUI_DRAG_MOVE`. Dropping onto the source window
+itself is allowed and produces both events on the same connection,
+drop first. libgui reads the drop memfd into memory and closes the fd
+before delivering the event; a malformed drop (unknown format or
+action, size outside 0..1 MiB, missing fd, memfd size mismatch,
+embedded NUL) is discarded rather than delivered or treated as a
+disconnect.
+
 ## libgui API
 
 `#include <gui.h>` and link `-lgui`. One connection per app is the
@@ -229,7 +338,9 @@ libgui tracks up to 16 windows per connection and every drawing/widget
 call takes the window id returned by `gui_create_window`. All functions
 return 0 on success and -1 on error with `errno` set, except
 `gui_connect` (NULL on error), `gui_create_window` (window id > 0, or
--1) and `gui_poll_event` (1 event, 0 timeout, -1 disconnected).
+-1), `gui_poll_event` (1 event, 0 timeout, -1 disconnected) and the
+clipboard getters (a `malloc`'d string the caller frees, or NULL with
+`errno` set).
 `gui_disconnect(NULL)` is a no-op. Text arguments longer than 127 bytes
 are truncated; NULL text is treated as empty where that makes sense.
 
@@ -282,6 +393,8 @@ int gui_draw_image_rgba(gui_t *gui, int window, int x, int y, int width,
 int gui_draw_image_file(gui_t *gui, int window, const char *path, int x, int y,
                         int width, int height);
 int gui_present(gui_t *gui, int window);
+uint32_t *gui_window_pixels(gui_t *gui, int window, int *stride_pixels);
+int gui_present_rect(gui_t *gui, int window, int x, int y, int width, int height);
 int gui_flush(gui_t *gui);
 int gui_begin_batch(gui_t *gui);
 int gui_end_batch(gui_t *gui);
@@ -294,14 +407,48 @@ Drawing calls are queued into the automatic IPC batch described above;
 `gui_sync` flushes, asks the WM for a sync acknowledgement and waits
 (up to 5 seconds) until the WM has composed and presented everything
 sent so far, queueing any events that arrive meanwhile; benchmarks and
-tests use it to measure presented frames instead of queued drawing.
+tests use it to measure presented frames instead of queued drawing. With `JAPOS_UI_STATS=1`
+the WM also reports `surface_attaches`, `surface_failures`,
+`present_rects`, `damage_regions`, `damage_regions_max` and
+`compose_fast` counters alongside the compose/present totals.
 Zero-size rectangles and zero-radius circles are no-ops returning 0.
 Negative sizes, text scale outside 1..4, circle radius above 2000,
 image size above 960x660 and unknown window ids fail locally with
 `EINVAL` and send nothing. `gui_round_rect` with border
 `GUI_TRANSPARENT` (0) draws no border.
 
-`gui_draw_image_rgba` sends `width*height*4` RGBA bytes in chunks;
+`gui_window_pixels` returns a direct pointer to the window canvas as
+XRGB8888 pixels (`0x00RRGGBB`, top byte ignored), with
+`*stride_pixels` set to the content width when `stride_pixels` is
+non-NULL. The first call creates a memfd of `width*height*4` bytes,
+`ftruncate`s and `mmap`s it `MAP_SHARED`, flushes any queued drawing
+first, attaches it with `GUI_SURFACE_ATTACH` via `ipc_send_fd`, and
+waits (up to 5 seconds) for `GUI_SURFACE_ACK`; the WM copies the
+existing canvas into the surface before acknowledging, so the pointer
+starts out holding whatever was already drawn, and later primitive
+commands draw into the same pixels. Later calls return the cached
+pointer. The pointer stays valid until `gui_destroy_window` or
+`gui_disconnect`, which `munmap` and close the libgui side; the app
+must not free it. Write pixels, then call `gui_present_rect` for the
+rectangle changed (clipped to the content by the WM; zero size is a
+no-op, negative size is `EINVAL`): it also presents any primitive
+damage still pending, and like `gui_present` it flushes unless an
+explicit batch is open. Plain `gui_present` only repaints primitive
+damage, so direct pixel writes need `gui_present_rect`. There is no
+fence or double buffering: `gui_present_rect` orders the repaint after
+the writes that precede it on the same connection, but writing again
+immediately after presenting can race the WM composition and tear;
+call `gui_sync` after `gui_present_rect` when the frame must be fully
+presented before the pixels are touched again. If attaching fails,
+`gui_window_pixels` returns NULL with `errno` set and the window keeps
+working through the primitive/image-chunk path; the automatic users
+(`gui_draw_image_rgba`, TinyGL swap) try once per window and then use
+the fallback without retrying every frame, while an explicit
+`gui_window_pixels` call retries the attach.
+
+`gui_draw_image_rgba` uses the shared surface when possible, copying
+only the clipped rectangle; otherwise it sends `width*height*4` RGBA
+bytes in chunks;
 pixels are not copied after the call returns, so the buffer only needs
 to live for the call. `gui_draw_image_file` decodes a JPEG or PNG file
 with stb_image inside libgui (other formats are not compiled in),
@@ -338,6 +485,10 @@ struct gui_event {
                      key: 1 if character; focus: 1 if focused */
     int key;      /* keysym / codepoint */
     int widget;   /* widget id for button/text events */
+    int drop_format;  /* GUI_EV_DROP: GUI_CLIPBOARD_TEXT/FILES */
+    int drop_size;    /* GUI_EV_DROP: payload bytes, without the NUL */
+    int drop_action;  /* GUI_EV_DROP / GUI_EV_DRAG_DONE: GUI_DRAG_* */
+    char *drop_data;  /* GUI_EV_DROP: payload, owned by libgui */
     char text[128];
 };
 
@@ -346,8 +497,24 @@ int gui_wait_event(gui_t *gui, struct gui_event *event);
 ```
 
 `GUI_EV_MOUSE`, `GUI_EV_KEY`, `GUI_EV_BUTTON`, `GUI_EV_TEXT`,
-`GUI_EV_TEXT_ENTER`, `GUI_EV_CLOSE` and `GUI_EV_FOCUS` mirror the wire
-events above. `gui_poll_event` with `timeout_ms` > 0 waits at most that
+`GUI_EV_TEXT_ENTER`, `GUI_EV_CLOSE`, `GUI_EV_FOCUS`, `GUI_EV_DROP`
+(113) and `GUI_EV_DRAG_DONE` (114) mirror the wire events above. For
+`GUI_EV_DROP`, `window` is the destination window, `x,y` the drop
+position in content coordinates, `drop_format`/`drop_size`/
+`drop_action` describe the payload and
+`drop_data` points to the payload as a NUL-terminated string of
+`drop_size` bytes (a file list keeps its `\n` separators). libgui owns
+`drop_data`: it stays valid until the next `gui_poll_event` /
+`gui_wait_event` call or `gui_disconnect`, whichever comes first, and
+the app must not free it; copy it if it must live longer. Drops that
+arrive during a synchronous wait (`gui_sync`, clipboard get, surface
+attach, window creation) are queued with their payload and delivered
+by later polls in order, each with its own `drop_data`. For
+`GUI_EV_DRAG_DONE`, `window` is the source window, `kind` is 1 when
+the drop was accepted and 0 when it was cancelled or rejected, and
+`drop_action` is the action requested at drag start (`GUI_DRAG_COPY` /
+`GUI_DRAG_MOVE`). For every other event type
+`drop_data` is NULL and the `drop_*` fields are 0. `gui_poll_event` with `timeout_ms` > 0 waits at most that
 long, 0 returns immediately, and -1 (or `gui_wait_event`) waits
 forever. On timeout it returns 0 with `event.type == GUI_EV_NONE`. On
 disconnect or protocol error it returns -1 with
@@ -355,6 +522,70 @@ disconnect or protocol error it returns -1 with
 `ENOTCONN`, `EPROTONOSUPPORT`); after that, drawing calls fail with
 `ENOTCONN` and the app should exit. A close request is a normal event
 (return 1, `GUI_EV_CLOSE`), not a disconnect.
+
+Notifications, clipboard and drag and drop:
+
+```c
+int gui_notify(gui_t *gui, const char *title, const char *body, int urgency);
+int gui_clipboard_set_text(gui_t *gui, const char *text);
+int gui_clipboard_set_files(gui_t *gui, const char *paths);
+char *gui_clipboard_get_text(gui_t *gui);
+char *gui_clipboard_get_files(gui_t *gui);
+int gui_drag_start_text(gui_t *gui, int window, const char *text, int action);
+int gui_drag_start_files(gui_t *gui, int window, const char *paths,
+                         int action);
+```
+
+`gui_notify` posts a desktop notification. `urgency` is
+`GUI_NOTIFY_LOW`, `GUI_NOTIFY_NORMAL` or `GUI_NOTIFY_CRITICAL`;
+anything else fails with `EINVAL` and sends nothing. NULL title or
+body counts as empty, but both empty is `EINVAL`. Newlines in the
+title become spaces; libgui joins title and body with a single `\n`
+(omitted when one side is empty), truncates the result to 127 bytes,
+suggests a 5000 ms timeout (`GUI_NOTIFY_TIMEOUT_MS`) and does not wait
+for a reply, so a long title can crowd out the body: keep both short.
+
+The clipboard setters copy the payload into a fresh memfd and hand it
+to the WM, which keeps it as the single clipboard payload described
+above, replacing any previous copy in either format;
+the caller's string only needs to live for the call. `text` may
+contain newlines and tabs; `paths` is one path per line separated by
+`\n` (trailing newlines are stripped before sending; empty lines,
+`\r` and other control characters are `EINVAL`). An empty string is
+allowed and stores an empty payload. NULL is `EINVAL`, and a payload
+over `GUI_CLIPBOARD_MAX_BYTES` (1 MiB) fails with `EMSGSIZE` before
+anything is sent. The getters are synchronous: they flush, send
+`GUI_CLIPBOARD_GET` and wait up to 5 seconds for `GUI_CLIPBOARD_DATA`,
+queueing normal events (including drops, with payload) for the next
+poll, then read the returned memfd, close it and return the payload
+as a `malloc`'d NUL-terminated string the caller frees with `free`.
+The file getter returns the stored lines exactly as set, `\n`
+separators included and no trailing newline added. On failure they
+return NULL with `errno` set: the WM's errno when it answers the
+failure form (for example `ENOENT` when nothing was copied in that
+format), `ETIMEDOUT` after 5 seconds, `EMSGSIZE` for an oversized
+reply, or `EPROTONOSUPPORT` for a reply in the wrong format, without
+an fd, with a memfd size that differs from the announced size, or
+with an embedded NUL. Those reply errors do not disconnect the
+client.
+
+`gui_drag_start_text` / `gui_drag_start_files` start a drag from
+`window` with the same payload rules as the clipboard setters, except
+an empty payload is `EINVAL` (there is nothing to drag) and the limit
+is `GUI_DRAG_MAX_BYTES` (also 1 MiB, `EMSGSIZE` above it). `action`
+must be `GUI_DRAG_COPY` or `GUI_DRAG_MOVE`; the drag label sent to
+the WM is the first line of the payload, truncated to 127 bytes with
+control characters shown as spaces. The call returns as soon as the
+WM has the request; the outcome arrives as `GUI_EV_DRAG_DONE` on the
+source window, and the destination window (possibly in another app,
+possibly the same window) receives `GUI_EV_DROP`. Starting a drag is
+normally done from a mouse-down-plus-motion handler; libgui does not
+track the pointer itself.
+
+All seven calls flush any queued drawing batch first and are never
+batched themselves, including inside an explicit
+`gui_begin_batch`/`gui_end_batch` pair (the batch depth is unchanged,
+later drawing simply starts a new batch).
 
 ### Errors
 
@@ -372,6 +603,12 @@ disconnect or protocol error it returns -1 with
 - Image file errors: see `gui_draw_image_file` above. A failure in the
   middle of sending image chunks marks the connection disconnected,
   because the WM would be left waiting for the rest of the image.
+- Notify/clipboard/drag argument errors (urgency or action out of
+  range, NULL or empty-where-forbidden payload, malformed file list,
+  unknown drag window): -1 with `EINVAL`, nothing sent. A payload over
+  1 MiB: -1 (or NULL from a getter) with `EMSGSIZE`. Clipboard get
+  with nothing copied in that format: NULL with the WM's errno
+  (`ENOENT` by convention); no answer in 5 seconds: `ETIMEDOUT`.
 
 ## Complete example
 
@@ -430,7 +667,10 @@ and start the WM with `JAPOS_UI_STATS=1` for compose/present counters.
 
 TinyGL contexts in windows: `gui_gl_create(gui, window)` creates a
 TinyGL context sized to the window content, `gui_gl_swap_buffers(gl)`
-presents only the damaged rectangle, and `gui_gl_stats` reports frames,
+converts only the damaged rectangle directly into the shared window
+surface and presents it with `gui_present_rect` (falling back to the
+image-chunk path when no surface can be attached), and `gui_gl_stats`
+reports frames,
 damage and convert/present time. Link `-lgui -lTinyGL` and include
 `<GL/gl.h>`; see `docs/tinygl.md` for the full API, the fullscreen
 `<tgl_japos.h>` surface and the CPU fallback rules. `gldemo` is the
@@ -471,8 +711,8 @@ client runs ahead, but a frame with hundreds of primitives still costs
 WM drawing time: redraw only what changed (erase the old sprite with a
 filled rect, draw the new one), batch static scenery once into the
 retained canvas, and present once per frame. The WM repaints only the
-damaged bounding box of each window and composes only dirty screen
-rectangles, on the VirtioGPU scanout when available and on the
+damaged regions of each window (up to 16, merged only when the union
+barely inflates the area) and composes only dirty screen rectangles, on the VirtioGPU scanout when available and on the
 framebuffer otherwise, with identical visible behavior.
 
 ## Guide for the phase-3 apps
@@ -508,6 +748,14 @@ shapes:
 
 Limits to design around: content at most 960x660, 32 widgets per
 window, 127-byte text per call/widget, textbox content 127 bytes, text
-scale 1..4, image at most 960x660 RGBA per draw, and no resize event
+scale 1..4, image at most 960x660 RGBA per draw, clipboard and drag
+payloads at most 1 MiB each, notification title plus body at
+most 127 bytes, and no resize event
 (window size is fixed at creation; the user can move and minimize but
-not resize).
+not resize). Copy/paste and drag and drop fit the same shapes:
+`files` copies the selection with `gui_clipboard_set_files`, pastes
+with `gui_clipboard_get_files` and starts drags with
+`gui_drag_start_files`, handling `GUI_EV_DROP` (file lists) and
+`GUI_EV_DRAG_DONE` (delete the originals only after an accepted move);
+`notes` pastes with `gui_clipboard_get_text`, accepts text drops into
+its buffer and posts `gui_notify` after saving.

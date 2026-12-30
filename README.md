@@ -1,11 +1,17 @@
-# JapOS
+# JapOS 1.5
 
-JapOS is a complete x86_64 operating system written from scratch in C11 and
+JapOS 1.5 is a complete x86_64 operating system written from scratch in C11 and
 NASM assembly. It boots through GRUB using the Multiboot2 protocol, renders a
 graphical text console on a linear framebuffer with an embedded 8x16 font,
 and runs a multi-user userland with its own static libc, init, shell, text
 editor, networking stack, native C toolchain and 42 standalone
 command-line utilities.
+
+New here? Read the [JapOS Handbook](docs/handbook/README.md) — installation,
+live session, configuration, desktop, browser and JapSearch, packages,
+drivers, development, SDK, apps, games, backup and updates, a command
+reference and the honest limits. The handbook also ships inside the system at
+`/usr/share/doc/handbook/` (Markdown, without screenshots).
 
 ## Features
 
@@ -81,8 +87,39 @@ command-line utilities.
   `cc` driver, plus from-scratch JapOS x86-64 assembler (`as`) and static
   linker (`ld`), so C programs compile, assemble, link and run entirely
   inside JapOS against the installed headers and libc
-- jap-install copies the live TAR/initrd system to an ext2 disk mounted on
-  /mnt, writes an install marker and edits /etc/rc for switch-root
+- Live session: the ISO boots to a graphical desktop with a welcome
+  window (Try JapOS / Install JapOS / Terminal) when no installed system
+  is found; GRUB also offers JapOS Live, JapOS Text and JapOS Installer
+  entries. Hardware drivers are auto-detected at boot by PCI ID and
+  loaded as `.jmod` modules; see `docs/live.md`
+- Graphical installer (`/usr/apps/installer`) and text backend
+  (`jap-install`): real disks and partitions with sizes, dual boot into
+  an existing partition or free space without touching other systems,
+  user with salted password hash, hostname, language/keyboard,
+  Minimal/Desktop/Developer/Full profiles, per-package selection,
+  GUI-at-boot choice, explicit type-INSTALL confirmation before any
+  formatting, progress and a guided first boot that installs the
+  selected packages; see `docs/installer.md`
+- Multicore SMP: ACPI MADT or MP-table discovery, AP boot, per-CPU
+  LAPIC timers, reschedule and TLB-shootdown IPIs, load balancing across
+  cores, and `/proc/cpuinfo`, `/proc/stat`, and `/proc/smp`; user work
+  runs in parallel while kernel entry is serialized by a big kernel
+  lock. See `docs/smp.md`
+- USB hotplug on UHCI, EHCI, and xHCI: one BOT pendrive and one HID
+  boot keyboard per controller can be removed and reinserted without
+  restarting; removal fails filesystem I/O with `ENODEV` instead of
+  hanging. See `docs/usb-hotplug.md`
+- Audio mixer (`audiod`) over AC97 with per-client gain, master
+  volume/mute applied to the mixed samples, `volume`, `mixer`, `aplay`,
+  a documented `<sys/audio.h>` client API, the Sound and Power desktop
+  app, and a null-sink fallback without hardware. Clean shutdown,
+  poweroff, halt, and reboot sync filesystems first; see
+  `docs/audio-power.md`
+- Central configuration in `/etc/japos.conf` (boot modules, services,
+  network, desktop theme/wallpaper/font, shell, users, power, GUI at
+  boot) with the `japconf` tool to list, get, set, validate and apply
+  settings; invalid values are refused without touching the file; see
+  `docs/config.md`
 
 ## Build
 
@@ -143,10 +180,20 @@ TLS 1.3, SNI, ALPN http/1.1 and certificate verification against
 a private CA and --no-check-certificate only for testing. nc --tls is a TLS
 client, and nc --tls -l with --cert and --key is a TLS server.
 
-## Install to an ext2 disk
+## Live session and installation
 
-Start JapOS with an AHCI ext2 disk. The Makefile creates build/disk.img as
-a 64 MiB ext2 filesystem when it does not already exist:
+Booting the ISO opens the live desktop with a welcome window when no
+installed system is found on disk. Choose Install JapOS to run the
+graphical installer, or boot the JapOS Text GRUB entry for a text login
+(live account `live` with an empty password, or root/root) and run
+`jap-install` there. The installer shows real disks and partitions,
+supports dual boot into an existing partition or free space, creates
+your user, and only formats after you type INSTALL on the summary
+screen. See `docs/live.md` and `docs/installer.md`.
+
+The classic text flow still works. Start JapOS with an AHCI ext2 disk
+(the Makefile creates build/disk.img as a 64 MiB ext2 filesystem when
+it does not already exist):
 
     make run-disk
 
@@ -205,7 +252,12 @@ See `docs/passwords.md`.
 
 After login the JapOS shell starts with the prompt `japos>`. Type `help`
 for the list of builtins and programs. The editor is started with
-`edit <file>`.
+`edit <file>`. When `system.gui_boot=yes` in `/etc/japos.conf` (the
+default for Desktop/Developer/Full installs), login opens the
+graphical desktop instead; the JapOS Text GRUB entry always forces a
+text login. System-wide settings live in `/etc/japos.conf` and are
+managed with `japconf list|get|set|validate|apply`; see
+`docs/config.md`.
 
 ## Graphical desktop and window manager (ui)
 
@@ -225,21 +277,34 @@ the same desktop and a software cursor. The chosen path is logged to
 stderr, for example `ui: using VirtioGPU 1280x800 with hardware
 cursor` or `ui: using framebuffer fallback 1024x768 (...)`.
 `JAPOS_UI_STATS=1` prints presentation statistics on exit, and
-`guibench` measures synchronized frames through libgui.
+`guibench` measures synchronized frames through libgui, with named
+scenarios selected by `--scenario`: `commands` (the default drawing
+load), `drag`, `menu`, `typing`, `scroll`, `image` and `surface`.
 
-- **Desktop**: wallpaper from `/etc/ui.conf`, overridden by
-  `~/.config/ui.conf` (`wallpaper=<name-or-path>`, JPG or PNG decoded
-  with the vendored stb_image, crop-to-fill), icons from
+- **Desktop**: wallpaper, theme, font scale and icon size from the
+  `desktop.*` keys in `/etc/japos.conf`, applied live by the running WM;
+  the start-menu wallpaper switcher persists to `~/.config/ui.conf`, and
+  the newer of the two files wins for appearance. Icons come from
   `/usr/share/applications/*.desktop` and `~/Desktop/*.desktop`
-  (Name, Exec, Icon, Comment), 64x64 icons from `/usr/share/icons/`
-  (`.png` or `.jpg` by base name), click to select, double-click or
-  Enter to launch. Graphical apps live in `/usr/apps/`.
+  (Name, Exec, Icon, Comment), with transparent vivid icons from
+  `/usr/share/icons/` (`.png` or `.jpg` by base name), click to select,
+  double-click or Enter to launch. Graphical apps live in `/usr/apps/`.
 - **Taskbar and start menu**: start button with the app list, wallpaper
-  switcher (persisted to `~/.config/ui.conf`) and exit; one button per
-  open window with focus/minimize/restore; clock and date.
-- **Windows**: rounded corners, soft shadow, title bar with icon,
+  switcher and exit; four workspace buttons plus an `All` window
+  overview; one button per open window on the current workspace with
+  focus/minimize/restore; clock and date. Alt+1 to Alt+4 switches
+  workspace, Alt+Shift+1 to Alt+Shift+4 moves the focused window, and
+  Alt+O opens the overview.
+- **Windows**: rounded corners, soft shadow, translucent taskbar, menu
+  and notifications, short fade/slide animations for open, minimize,
+  restore, menu, workspace and notifications, title bar with icon,
   minimize and close buttons, drag by the title bar, click to focus,
-  Alt+Tab to cycle, Esc closes the start menu.
+  Alt+Tab to cycle, Esc closes the start menu or overview.
+- **Notifications, clipboard and drag and drop**: libgui exposes
+  `gui_notify`, shared text/file clipboard payloads transferred by memfd,
+  and drag-and-drop events between supporting apps. Files, Notes and
+  Terminal use them for copy/paste and dragging files or text.
+  `docs/desktop.md` describes the desktop behavior and shortcuts.
 - **Graphics API**: apps link `libgui` (`/usr/include/gui.h`,
   `/usr/lib/libgui.a`) and compile inside JapOS with
   `cc app.c -lgui -o app`. The API creates windows, draws primitives
@@ -254,14 +319,28 @@ cursor` or `ui: using framebuffer fallback 1024x768 (...)`.
   is a runnable demonstration. `docs/kernel-ipc.md` documents the IPC
   subsystem, mouse and video group underneath.
 - **Apps**: graphical programs in `/usr/apps/`, launched from the
-  desktop, the start menu, or a shell while `ui` is running. `files`
-  browses directories and opens text in `notes` and images in
-  `image_viewer`; `notes` is a multi-line text editor with save;
-  `term` runs `/bin/shell` in a window; `tasks` lists processes from
-  `/proc` and can terminate them (pid 1, the window manager and itself
+  desktop, the start menu, or a shell while `ui` is running. `settings`
+  edits `/etc/japos.conf` through the configuration API with live desktop
+  appearance changes; `software` searches, installs, removes and upgrades
+  pkg packages with confirmation for destructive actions; `files`
+  browses directories with create/copy/move/rename/delete, search,
+  clipboard and drag and drop, and opens text in `notes` and images in
+  `image_viewer`; `notes` is a multi-line text editor with save,
+  clipboard and drops; `term` runs `/bin/shell` in a window with tabs,
+  persistent history, scrollback search, clipboard and drops; `tasks`
+  lists processes from `/proc` and can terminate them (pid 1, the window manager and itself
   are protected); `image_viewer` shows JPG/PNG images and steps
-  through the folder; `snake`, `tetris` and `pong` are complete
-  keyboard/mouse games with score, pause and restart. Sources live in
+  through the folder; `documents` and `spreadsheet` are an office pair
+  with real saved files, `calendar` and `contacts` keep persistent
+  personal data, `music` plays WAV playlists through the audio stack,
+  `pdfviewer` reads PDF pages with zoom, `mail` reads POP3 and sends
+  SMTP mail for local or trusted servers, and `backup` creates verified
+  user backups; `snake`, `tetris` and `pong` are complete
+  keyboard/mouse games with score, pause and restart. The larger games
+  ship as the separate `jap-games` package: a three level platformer, a
+  TinyGL 3D racer, a tower defense and a village RPG. `jap-backup` and
+  `jap-update` provide verified backup, restore and system updates with
+  rollback. `docs/apps.md` describes all of them. Sources live in
   `userland/apps/`.
 - **Legacy**: `japos-ui` is the earlier full-screen control center from
   pull request #1, kept as a standalone binary.
@@ -394,6 +473,38 @@ run `sdldemo`, and compile programs inside JapOS with
 `cc -I/usr/share/sdl2-lib/include app.c -lSDL2 -lgui -o app`.
 See `docs/sdl2.md` for the support matrix.
 
+## Browser
+
+The `browser` pkg package is a graphical web browser on libgui with
+its own HTML/CSS engine and JavaScript by QuickJS 2026-06-04 (MIT,
+vendored unmodified in the package source). Tabs, bookmarks,
+history, downloads, forms, images and desktop notifications,
+clipboard and drag and drop are supported. HTTP and HTTPS verify
+certificates through Mbed TLS, with redirects, cookies and a small
+cache. Scripts run with memory and time limits so a bad page cannot
+freeze the desktop. It targets real simple sites and documentation,
+not heavy modern web apps: no flexbox or grid layout, web fonts,
+video or WebGL. Install with `pkg install browser`, run `browser`,
+or use the desktop Browser icon. It opens on JapSearch, the local
+start page at `/usr/share/browser/japsearch.html` in the base system,
+whose search goes to English Wikipedia; bookmarks and history are on
+`about:home`. See `docs/browser.md` for the supported HTML, CSS and
+DOM subset.
+
+## Development
+
+Development packages in the repository: GNU Make 4.4.1, zlib 1.4,
+SQLite 3.55.0, ncurses 6.6, libpng 1.6.59, FreeType 2.15.0 and
+Git 2.56.1 (local, git and ssh transports; no HTTPS transport), plus
+zepto 1.1.0 as a light IDE (project sidebar, Ctrl+B/F5 build, error
+list with jump to file and line) and jap-sdk 1.5.0 with `jap-lua`
+(Lua 5.3 with a desktop `jap` module: windows, widgets, notifications,
+clipboard, files, network, packages), `jap-new` app templates and
+Lua/C examples. The base system adds the `jdb` debugger (breakpoints
+by symbol, single-step, registers and memory; see
+`docs/debugger.md`). A multi-file Make+zlib+SQLite project builds and
+runs inside JapOS. See `docs/development.md`.
+
 ## Tests
 
 Build first, then run the QEMU integration suite:
@@ -443,11 +554,14 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - userland/ui: graphical desktop and window manager (`/bin/ui`)
 - userland/gui: libgui client library and the GUI IPC protocol header
 - userland/apps: graphical apps installed in /usr/apps (files, notes,
-  term, tasks, image_viewer, snake, tetris, pong)
+  term, tasks, image_viewer, documents, spreadsheet, calendar,
+  contacts, music, pdfviewer, mail, backup, snake, tetris, pong)
 - userland/stb: vendored stb_image.h, unmodified upstream file
 - share: desktop icons, wallpapers and .desktop entries for the initrd
 - docs: kernel IPC/mouse/video group, GUI IPC/API, VirtioGPU
-  /dev/gpu0 API, pkg package format and loadable driver documentation
+  /dev/gpu0 API, pkg package format and loadable driver documentation;
+  docs/handbook is the user handbook, also installed to
+  /usr/share/doc/handbook in the initrd (Markdown only)
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd

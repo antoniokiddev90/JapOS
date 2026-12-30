@@ -16,6 +16,7 @@ struct ipc_message {
     struct ipc_message *next;
     size_t len;
     int sender_pid;
+    struct file *passed;
     uint8_t data[];
 };
 struct ipc_queue {
@@ -78,6 +79,7 @@ static void queue_clear(struct ipc_queue *queue) {
     struct ipc_message *message = queue->head;
     while (message) {
         struct ipc_message *next = message->next;
+        if (message->passed) file_put(message->passed);
         kfree(message);
         message = next;
     }
@@ -264,9 +266,11 @@ int ipc_is_endpoint(struct file *f) {
 static int queue_has_space(struct ipc_queue *queue, size_t len) {
     return queue->count < IPC_QUEUE_MESSAGES && queue->bytes + len <= IPC_QUEUE_BYTES;
 }
-int ipc_send_message(struct file *f, const void *buf, size_t len, int flags) {
+int ipc_send_message_fd(struct file *f, const void *buf, size_t len, int flags,
+                        struct file *passed) {
     struct ipc_private *priv = f->inode->private;
     if (!priv || priv->is_service) return -EINVAL;
+    if (passed && !memfd_is_file(passed)) return -EINVAL;
     if (len == 0) return -EINVAL;
     if (len > IPC_MAX_MESSAGE) return -EMSGSIZE;
     if (flags & ~IPC_MSG_DONTWAIT) return -EINVAL;
@@ -281,6 +285,8 @@ int ipc_send_message(struct file *f, const void *buf, size_t len, int flags) {
             message->next = NULL;
             message->len = len;
             message->sender_pid = current_task->pid;
+            message->passed = passed;
+            if (passed) file_get(passed);
             if (len) memcpy(message->data, buf, len);
             if (queue->tail) queue->tail->next = message;
             else queue->head = message;
@@ -295,10 +301,21 @@ int ipc_send_message(struct file *f, const void *buf, size_t len, int flags) {
         ipc_block();
     }
 }
-int ipc_recv_message(struct file *f, void *buf, size_t len, int flags, int *sender_pid) {
+int ipc_send_message(struct file *f, const void *buf, size_t len, int flags) {
+    return ipc_send_message_fd(f, buf, len, flags, NULL);
+}
+static int ipc_fd_table_has_space(void) {
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!current_task->fds[i]) return 1;
+    }
+    return 0;
+}
+int ipc_recv_message_fd(struct file *f, void *buf, size_t len, int flags, int *sender_pid,
+                        struct file **passed_out, int want_fd) {
     struct ipc_private *priv = f->inode->private;
     if (!priv || priv->is_service) return -EINVAL;
     if (flags & ~(IPC_MSG_DONTWAIT | IPC_MSG_PEEK)) return -EINVAL;
+    if (passed_out) *passed_out = NULL;
     struct ipc_channel *channel = priv->channel;
     int side = priv->side;
     struct ipc_queue *queue = &channel->queues[side];
@@ -306,24 +323,35 @@ int ipc_recv_message(struct file *f, void *buf, size_t len, int flags, int *send
         struct ipc_message *message = queue->head;
         if (message) {
             if (message->len > len) return -EMSGSIZE;
+            if (!(flags & IPC_MSG_PEEK) && message->passed && want_fd &&
+                !ipc_fd_table_has_space()) return -EMFILE;
             if (message->len) memcpy(buf, message->data, message->len);
             if (sender_pid) *sender_pid = message->sender_pid;
             int result = (int)message->len;
             if (!(flags & IPC_MSG_PEEK)) {
+                struct file *passed = message->passed;
                 queue->head = message->next;
                 if (!queue->head) queue->tail = NULL;
                 queue->count--;
                 queue->bytes -= message->len;
                 kfree(message);
+                if (passed && want_fd && passed_out) *passed_out = passed;
+                else if (passed) file_put(passed);
                 ipc_wake_all();
             }
             return result;
         }
-        if (channel->closed[1 - side] || channel->closed[side]) return 0;
+        if (channel->closed[1 - side] || channel->closed[side]) {
+            if (sender_pid) *sender_pid = 0;
+            return 0;
+        }
         if ((flags & IPC_MSG_DONTWAIT) || (f->flags & O_NONBLOCK)) return -EAGAIN;
         if (ipc_interrupted()) return -EINTR;
         ipc_block();
     }
+}
+int ipc_recv_message(struct file *f, void *buf, size_t len, int flags, int *sender_pid) {
+    return ipc_recv_message_fd(f, buf, len, flags, sender_pid, NULL, 0);
 }
 static int ipc_read(struct file *f, void *buf, size_t len) {
     return ipc_recv_message(f, buf, len, 0, NULL);
