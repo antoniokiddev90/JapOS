@@ -1593,7 +1593,7 @@ static void usage(void) {
 }
 int main(int argc, char **argv) {
     load_config();
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
+    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0 || strcmp(argv[1], "/help") == 0) {
         usage();
         return argc < 2 ? 1 : 0;
     }
