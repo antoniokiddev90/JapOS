@@ -72,8 +72,11 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32
     outl(0xcf8, address);
     outl(0xcfc, value);
 }
+char pci_proc_buf[4096];
 void pci_init(void) {
     int found = 0;
+    size_t pos = 0;
+    pci_proc_buf[0] = 0;
     for (int bus = 0; bus < 256; bus++) {
         for (int slot = 0; slot < 32; slot++) {
             uint32_t id = pci_read32((uint8_t)bus, (uint8_t)slot, 0, 0);
@@ -81,6 +84,11 @@ void pci_init(void) {
             uint32_t class_code = pci_read32((uint8_t)bus, (uint8_t)slot, 0, 8);
             kprintf("pci: %02x:%02x.0 vendor=%04x device=%04x class=%06x\n", bus, slot,
                     id & 0xffff, id >> 16, class_code >> 8);
+            if (pos < sizeof(pci_proc_buf) - 128) {
+                pos += (size_t)ksnprintf(pci_proc_buf + pos, sizeof(pci_proc_buf) - pos,
+                                         "%02x:%02x.0 vendor=%04x device=%04x class=%06x\n",
+                                         bus, slot, id & 0xffff, id >> 16, class_code >> 8);
+            }
             found++;
         }
     }

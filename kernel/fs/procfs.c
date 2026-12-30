@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "net.h"
+extern char pci_proc_buf[4096];
 
 struct proc_private {
     char *content;
@@ -7,7 +8,7 @@ struct proc_private {
     int pid;
     int kind;
 };
-enum proc_kind { PROC_ROOT, PROC_STAT, PROC_MEMINFO, PROC_CPUINFO, PROC_MOUNTS, PROC_UPTIME, PROC_PID_DIR, PROC_CMDLINE, PROC_STATUS, PROC_FD_DIR, PROC_NET_DIR, PROC_NET_DEV, PROC_NET_ROUTE, PROC_NET_ARP, PROC_NET_TCP, PROC_NET_UDP, PROC_IPC };
+enum proc_kind { PROC_ROOT, PROC_STAT, PROC_MEMINFO, PROC_CPUINFO, PROC_MOUNTS, PROC_UPTIME, PROC_PID_DIR, PROC_CMDLINE, PROC_STATUS, PROC_FD_DIR, PROC_NET_DIR, PROC_NET_DEV, PROC_NET_ROUTE, PROC_NET_ARP, PROC_NET_TCP, PROC_NET_UDP, PROC_IPC, PROC_PCI };
 static const struct inode_ops procfs_ops;
 static struct inode *proc_inode(uint32_t mode, int kind, int pid, const char *content) {
     struct inode *inode = inode_alloc(mode, &procfs_ops);
@@ -55,6 +56,8 @@ static char *generate_content(int kind, int pid) {
                   tick_count / 1000, (tick_count % 1000) / 10);
     } else if (kind == PROC_IPC) {
         ipc_format_proc(buf, 8192);
+    } else if (kind == PROC_PCI) {
+        ksnprintf(buf, 8192, "%s", pci_proc_buf);
     } else if (kind >= PROC_NET_DEV && kind <= PROC_NET_UDP) {
         net_format_proc(kind - PROC_NET_DEV + 1, buf, 8192);
     } else if (kind == PROC_CMDLINE) {
@@ -92,7 +95,7 @@ static int proc_read(struct file *f, void *buf, size_t len) {
 static const struct { const char *name; int kind; } proc_files[] = {
     { "stat", PROC_STAT }, { "meminfo", PROC_MEMINFO }, { "cpuinfo", PROC_CPUINFO },
     { "mounts", PROC_MOUNTS }, { "uptime", PROC_UPTIME }, { "ipc", PROC_IPC },
-    { "net", PROC_NET_DIR }
+    { "net", PROC_NET_DIR }, { "pci", PROC_PCI }
 };
 static const struct { const char *name; int kind; } proc_net_files[] = {
     { "dev", PROC_NET_DEV }, { "route", PROC_NET_ROUTE }, { "arp", PROC_NET_ARP },
