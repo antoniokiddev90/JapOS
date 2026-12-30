@@ -382,7 +382,10 @@ int main(int argc, char **argv) {
         "usr/share/applications/files.desktop",
         "usr/apps/files", "usr/apps/notes", "usr/apps/term",
         "usr/apps/tasks", "usr/apps/image_viewer", "usr/apps/snake",
-        "usr/apps/tetris", "usr/apps/pong", "bin/pkg", "etc/pkg.conf", "bin/passwd"
+        "usr/apps/tetris", "usr/apps/pong", "bin/pkg", "etc/pkg.conf", "bin/passwd",
+        "bin/gpuinfo", "bin/gputest", "bin/guibench", "usr/include/sys/gpu.h",
+        "bin/gldemo", "usr/lib/libTinyGL.a", "usr/include/GL/gl.h",
+        "usr/include/tgl_japos.h"
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         if (verify_file(required[i]) != 0) return 1;

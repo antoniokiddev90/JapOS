@@ -27,6 +27,10 @@ UI_C := $(wildcard userland/ui/*.c)
 UI_OBJ := $(patsubst %.c,build/%.o,$(UI_C))
 UI_CFLAGS := $(USER_CFLAGS) -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-missing-field-initializers -Wno-implicit-fallthrough
 LIBGUI := $(if $(wildcard userland/gui/gui.c),build/libgui.a)
+TINYGL_C := $(filter-out userland/tinygl/src/glx.c userland/tinygl/src/nglx.c,$(wildcard userland/tinygl/src/*.c))
+TINYGL_OBJ := $(patsubst %.c,build/%.o,$(TINYGL_C))
+TINYGL_HEADERS := $(wildcard userland/tinygl/include/GL/*.h) $(wildcard userland/tinygl/src/*.h)
+TINYGL_CFLAGS := $(USER_CFLAGS) -ffile-prefix-map=userland/tinygl= -Iuserland/tinygl/include -Iuserland/tinygl/src -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -Wno-sign-compare -Wno-unused-but-set-variable -Wno-missing-field-initializers -Wno-implicit-fallthrough
 SHARE_FILES := $(wildcard share/icons/* share/wallpapers/* share/applications/* etc/ui.conf)
 USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/ui build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN) $(APP_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
@@ -143,14 +147,40 @@ build/userland/gui/gui.o: userland/gui/gui.c userland/gui/gui_protocol.h userlan
 	@mkdir -p $(dir $@)
 	$(CLANG) $(UI_CFLAGS) -c $< -o $@
 
-build/libgui.a: build/userland/gui/gui.o
+build/userland/gui/gui_tgl.o: userland/gui/gui_tgl.c $(LIBC_HEADERS)
 	@mkdir -p $(dir $@)
-	$(AR) rcs $@ build/userland/gui/gui.o
+	$(CLANG) $(USER_CFLAGS) -c $< -o $@
+
+build/libgui.a: build/userland/gui/gui.o build/userland/gui/gui_tgl.o
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ build/userland/gui/gui.o build/userland/gui/gui_tgl.o
+
+build/userland/tinygl/src/%.o: userland/tinygl/src/%.c $(TINYGL_HEADERS) $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(TINYGL_CFLAGS) -c $< -o $@
+
+build/userland/tinygl/glue/japos_tgl.o: userland/tinygl/glue/japos_tgl.c $(TINYGL_HEADERS) $(LIBC_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CLANG) $(TINYGL_CFLAGS) -c $< -o $@
+
+build/libTinyGL.a: $(TINYGL_OBJ) build/userland/tinygl/glue/japos_tgl.o
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(TINYGL_OBJ) build/userland/tinygl/glue/japos_tgl.o
+
+build/bin/gldemo: userland/utils/gldemo.c build/crt0.o build/libc.a build/libgui.a build/libTinyGL.a userland/linker.ld $(LIBC_HEADERS) $(TINYGL_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(USER_CFLAGS) -Iuserland/tinygl/include -c $< -o build/utils/gldemo.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/gldemo.o build/libgui.a build/libTinyGL.a build/libc.a
 
 build/bin/guidemo: userland/utils/guidemo.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@) build/utils
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/guidemo.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/guidemo.o build/libgui.a build/libc.a
+
+build/bin/guibench: userland/utils/guibench.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/guibench.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/guibench.o build/libgui.a build/libc.a
 
 build/apps/%: userland/apps/%.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@) build/apps-obj
@@ -162,7 +192,7 @@ build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(L
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) build/libTinyGL.a $(TINYGL_HEADERS) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

@@ -49,6 +49,7 @@ void file_get(struct file *f) {
 void file_put(struct file *f) {
     if (!f) return;
     if (--f->refcount <= 0) {
+        if (f->release) f->release(f);
         inode_put(f->inode);
         kfree(f);
     }

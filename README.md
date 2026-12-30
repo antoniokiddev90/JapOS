@@ -49,6 +49,12 @@ command-line utilities.
 - Shell with pipes, redirections, background jobs, sequencing, conditional
   execution, variables, quoting, builtins and script execution
 - Full-screen ANSI text editor with Ctrl+S to save and Ctrl+Q to quit
+- VirtioGPU 2D driver (modern and transitional PCI transports,
+  control/cursor virtqueues, no virgl) behind a DRM-like `/dev/gpu0`
+  ioctl API (root:video 0660): dumb buffers, exclusive modeset master,
+  page flip with fences and hardware cursor, with CPU framebuffer
+  fallback when no device is present; see `docs/gpu.md`, `gpuinfo`
+  and `gputest`
 - Graphical desktop and window manager (`ui` builtin, `/bin/ui`) with
   wallpaper, .desktop icons, taskbar, start menu, rounded windows and a
   client graphics API over kernel IPC (`libgui`), plus the legacy
@@ -190,11 +196,22 @@ for the list of builtins and programs. The editor is started with
 ## Graphical desktop and window manager (ui)
 
 Type `ui` in the shell to open the graphical desktop. `/bin/ui` is a
-window manager that owns the framebuffer (`/dev/fb0`, root:video 0660,
-blit ioctls documented in `<sys/fb.h>`), the PS/2 mouse (`/dev/mouse`)
+window manager that owns the display, the PS/2 mouse (`/dev/mouse`)
 and the keyboard, and serves graphical apps over the kernel IPC service
 named `ui`. It ships root:video mode 2755; apps run with the user's own
-credentials and never touch the framebuffer or mouse directly.
+credentials and never touch the display or mouse directly. At startup
+it tries the VirtioGPU path first: when `/dev/gpu0` reports a device
+and the DRM-like master is free, the desktop uses the preferred GPU
+mode (1280x800 with QEMU's default virtio-gpu-pci), double-buffered
+scanout buffers, dirty-rectangle writes, page flips and the hardware
+cursor. With no device, a busy master, `JAPOS_UI_FORCE_CPU=1`, or any
+GPU failure, it falls back to the Multiboot2 framebuffer (`/dev/fb0`,
+root:video 0660, blit ioctls in `<sys/fb.h>`, normally 1024x768) with
+the same desktop and a software cursor. The chosen path is logged to
+stderr, for example `ui: using VirtioGPU 1280x800 with hardware
+cursor` or `ui: using framebuffer fallback 1024x768 (...)`.
+`JAPOS_UI_STATS=1` prints presentation statistics on exit, and
+`guibench` measures synchronized frames through libgui.
 
 - **Desktop**: wallpaper from `/etc/ui.conf`, overridden by
   `~/.config/ui.conf` (`wallpaper=<name-or-path>`, JPG or PNG decoded
@@ -215,7 +232,10 @@ credentials and never touch the framebuffer or mouse directly.
   (rectangles, rounded rectangles, lines, circles, text, JPG/PNG
   images), provides WM-drawn buttons, text boxes and labels, and
   delivers mouse, keyboard, widget, focus and close events with
-  `gui_poll_event` timeouts for games. `docs/gui-ipc.md` documents the
+  `gui_poll_event` timeouts for games. Drawing calls are batched into
+  single IPC messages automatically and flushed by `gui_present`,
+  `gui_poll_event`, `gui_flush` or `gui_end_batch`; `gui_sync` waits
+  until the WM has presented. `docs/gui-ipc.md` documents the
   typed IPC protocol and the API with a complete example; `guidemo`
   is a runnable demonstration. `docs/kernel-ipc.md` documents the IPC
   subsystem, mouse and video group underneath.
@@ -326,12 +346,50 @@ implementation shared with login password hashing. Installed state lives in `/va
 built on the host with `tools/mkpkg.py`; see `docs/pkg.md` for the
 full package and index format.
 
+## TinyGL and OpenGL-style rendering
+
+TinyGL 0.4.1 by Fabrice Bellard (MIT) is vendored unmodified in
+`userland/tinygl` and built as `/usr/lib/libTinyGL.a` with headers in
+`/usr/include/GL/`. Rendering is software (CPU rasterizer, RGB565
+color buffer); the JapOS backend accelerates the 2D path around it:
+damage-tracked conversion to RGBA/XRGB8888, VirtioGPU double-buffered
+page-flip presentation of the damaged rectangle when the process owns
+the GPU master, damage-only image updates inside libgui windows, and
+an identical framebuffer/CPU fallback when there is no VirtioGPU.
+`libgui` hosts a TinyGL context in a window through `gui_gl_create` /
+`gui_gl_swap_buffers` (link `-lgui -lTinyGL`), and `<tgl_japos.h>`
+exposes fullscreen and offscreen surfaces without the window manager.
+Run `gldemo` for a rotating textured, lit cube in a window, or
+`gldemo --fullscreen --frames 120` without `ui` for the direct GPU or
+framebuffer path; every run prints backend, fps, damage and
+convert/present timings. The same library is available as the
+`tinygl` pkg package. See `docs/tinygl.md`.
+
+## SDL2
+
+SDL 2.32.10, the last release of the real SDL2 line, is pinned as
+the fixed SDL2 version and available as the `sdl2-lib` pkg package
+under the zlib license. The port is minimal and honest: upstream
+core, events, surfaces and the software renderer unmodified, with
+JapOS glue for video and timer. Windows open through libgui when
+the desktop is running; fullscreen or no window manager presents
+directly through VirtioGPU page flips with framebuffer fallback.
+Audio is a silent dummy, threads, joystick, haptics and OpenGL
+windows fail with clear errors. Install with `pkg install sdl2-lib`,
+run `sdldemo`, and compile programs inside JapOS with
+`cc -I/usr/share/sdl2-lib/include app.c -lSDL2 -lgui -o app`.
+See `docs/sdl2.md` for the support matrix.
+
 ## Tests
 
 Build first, then run the QEMU integration suite:
 
     make
     python3 tools/test_japos.py
+
+Set JAPOS_GPU=1 to add a virtio-gpu-pci device to the suite boots and
+run the full /dev/gpu0 tests; without it the suite verifies the
+framebuffer fallback and reports the GPU tests as skipped.
 
 The suite boots the ISO with AHCI ext2 storage and e1000 user networking.
 It verifies DHCP configuration from rc, ifconfig, ARP, ICMP ping, TCP HTTP
@@ -351,7 +409,8 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - kernel/mm: physical memory, virtual memory, heap
 - kernel/sched: tasks, scheduler, signals, ELF loader
 - kernel/fs: VFS, ramfs/TAR, procfs, devfs, pipes, ext2
-- kernel/drivers: serial, keyboard, PCI, AHCI, ATA, e1000, block layer
+- kernel/drivers: serial, keyboard, mouse, PCI, AHCI, ATA, e1000,
+  VirtioGPU, block layer
 - kernel/net: Ethernet, ARP, IPv4, ICMP, UDP, TCP and socket layer
 - kernel/syscall: system call dispatch
 - kernel/lib: string functions, kernel printf, framebuffer console, ChaCha20 CSPRNG
@@ -371,8 +430,8 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
   term, tasks, image_viewer, snake, tetris, pong)
 - userland/stb: vendored stb_image.h, unmodified upstream file
 - share: desktop icons, wallpapers and .desktop entries for the initrd
-- docs: kernel IPC/mouse/video group, GUI IPC/API and pkg package
-  format documentation
+- docs: kernel IPC/mouse/video group, GUI IPC/API, VirtioGPU
+  /dev/gpu0 API and pkg package format documentation
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd
@@ -388,8 +447,10 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - Built-in accounts use well-known default passwords (root/root,
   user/user) with fixed documented salts; change them with `passwd`
   after installing
-- Graphical desktop: one 1024x768 framebuffer, windows up to 960x660
-  content, no window resizing yet
+- Graphical desktop: VirtioGPU preferred mode or the 1024x768
+  framebuffer fallback, windows up to 960x660 content, no window
+  resizing yet; VirtioGPU is 2D only with synchronous presentation,
+  CPU composition and no buffer mmap yet
 - C toolchain: no TLS runtime (`__thread` is rejected at link time),
   `--gc-sections` accepted without real section garbage collection, and
   inline assembly in AT&T syntax only (no Intel syntax)
@@ -410,6 +471,13 @@ license text is preserved in userland/chibicc/LICENSE.
 
 stb_image in userland/stb is used under the MIT License; its license
 text is preserved in userland/stb/stb_image.h and the NOTICE file.
+
+TinyGL 0.4.1 in userland/tinygl is used under the MIT License. Its
+upstream license text is preserved in userland/tinygl/LICENSE.
+
+SDL 2.32.10 in the sdl2-lib package is used under the zlib License.
+Its upstream license text is preserved in the package as
+licenses/SDL.txt. See the NOTICE file.
 
 Mbed TLS 3.6.8 in userland/mbedtls is used under the Apache License,
 Version 2.0. Its upstream license text is preserved in

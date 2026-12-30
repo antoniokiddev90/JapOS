@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 typedef struct gui gui_t;
+typedef struct gui_gl gui_gl_t;
 typedef uint32_t gui_color_t;
 
 #define GUI_RGBA(r, g, b, a) \
@@ -101,6 +102,10 @@ int gui_draw_image_rgba(gui_t *gui, int window, int x, int y, int width,
 int gui_draw_image_file(gui_t *gui, int window, const char *path, int x, int y,
                         int width, int height);
 int gui_present(gui_t *gui, int window);
+int gui_flush(gui_t *gui);
+int gui_begin_batch(gui_t *gui);
+int gui_end_batch(gui_t *gui);
+int gui_sync(gui_t *gui);
 
 int gui_button(gui_t *gui, int window, int id, int x, int y, int width,
                int height, const char *label);
@@ -112,5 +117,23 @@ int gui_widget_remove(gui_t *gui, int window, int id);
 
 int gui_poll_event(gui_t *gui, struct gui_event *event, int timeout_ms);
 int gui_wait_event(gui_t *gui, struct gui_event *event);
+
+struct gui_gl_stats {
+    uint64_t frames;
+    uint64_t damage_pixels;
+    uint64_t full_pixels;
+    uint64_t convert_ns;
+    uint64_t present_ns;
+    int last_damage_width;
+    int last_damage_height;
+};
+
+gui_gl_t *gui_gl_create(gui_t *gui, int window);
+void gui_gl_destroy(gui_gl_t *gl);
+int gui_gl_make_current(gui_gl_t *gl);
+int gui_gl_swap_buffers(gui_gl_t *gl);
+int gui_gl_size(gui_gl_t *gl, int *width, int *height);
+int gui_gl_resize(gui_gl_t *gl, int width, int height);
+int gui_gl_stats(gui_gl_t *gl, struct gui_gl_stats *stats);
 
 #endif

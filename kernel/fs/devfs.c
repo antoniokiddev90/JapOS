@@ -1,6 +1,6 @@
 #include "kernel.h"
 
-enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK, DEV_MOUSE, DEV_FB };
+enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK, DEV_MOUSE, DEV_FB, DEV_GPU };
 struct dev_private {
     int kind;
     struct blkdev *blk;
@@ -19,7 +19,7 @@ static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint
     inode->dev_id = 3;
     inode->ino = 200000 + (uint64_t)kind * 100 + (blk ? (uint64_t)(blk->name[2] - 'a') : 0);
     inode->uid = 0;
-    inode->gid = kind == DEV_MOUSE || kind == DEV_FB ? VIDEO_GID : 0;
+    inode->gid = kind == DEV_MOUSE || kind == DEV_FB || kind == DEV_GPU ? VIDEO_GID : 0;
     if (kind == DEV_FB) inode->size = console_fb_size();
     if (blk) inode->size = blk->sectors * blk->sector_size - partition_offset;
     return inode;
@@ -46,6 +46,8 @@ static int dev_read(struct file *f, void *buf, size_t len) {
     }
     case DEV_MOUSE:
         return mouse_read(buf, len, (f->flags & O_NONBLOCK) != 0);
+    case DEV_GPU:
+        return -EINVAL;
     case DEV_FB: {
         int result = console_fb_read(f->offset, buf, len);
         if (result > 0) f->offset += (uint64_t)result;
@@ -82,6 +84,7 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
         serial_write(buf, len);
         return (int)len;
     case DEV_MOUSE:
+    case DEV_GPU:
         return -EINVAL;
     case DEV_FB: {
         int result = console_fb_write(f->offset, buf, len);
@@ -109,7 +112,7 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
 static const struct { const char *name; int kind; } dev_entries[] = {
     { "tty", DEV_TTY }, { "console", DEV_TTY }, { "null", DEV_NULL }, { "zero", DEV_ZERO },
     { "random", DEV_RANDOM }, { "urandom", DEV_RANDOM }, { "kbd", DEV_KBD }, { "ttyS0", DEV_SERIAL },
-    { "mouse", DEV_MOUSE }, { "fb0", DEV_FB }
+    { "mouse", DEV_MOUSE }, { "fb0", DEV_FB }, { "gpu0", DEV_GPU }
 };
 static int dev_readdir(struct file *f, uint64_t index, char *name, uint64_t *ino, uint8_t *type) {
     if (index == 0 || index == 1) {
@@ -154,7 +157,7 @@ static struct inode *dev_lookup(struct inode *dir, const char *name) {
     }
     for (size_t i = 0; i < sizeof(dev_entries) / sizeof(dev_entries[0]); i++) {
         if (strcmp(name, dev_entries[i].name) == 0) {
-            uint32_t mode = dev_entries[i].kind == DEV_MOUSE || dev_entries[i].kind == DEV_FB ? 0660 : 0666;
+            uint32_t mode = dev_entries[i].kind == DEV_MOUSE || dev_entries[i].kind == DEV_FB || dev_entries[i].kind == DEV_GPU ? 0660 : 0666;
             return dev_inode(S_IFCHR | mode, dev_entries[i].kind, NULL, 0);
         }
     }
@@ -180,6 +183,11 @@ int devfs_is_fb(struct file *f) {
     if (!f || !f->inode || f->inode->ops != &devfs_ops || !f->inode->private) return 0;
     struct dev_private *priv = f->inode->private;
     return priv->kind == DEV_FB;
+}
+int devfs_is_gpu(struct file *f) {
+    if (!f || !f->inode || f->inode->ops != &devfs_ops || !f->inode->private) return 0;
+    struct dev_private *priv = f->inode->private;
+    return priv->kind == DEV_GPU;
 }
 int devfs_fb_ioctl(struct file *f, uint64_t request, void *arg) {
     if (!devfs_is_fb(f)) return -EINVAL;

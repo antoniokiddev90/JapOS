@@ -249,6 +249,36 @@ static int sha256_file(const char *path, char out[65], long long *size_out) {
     if (size_out) *size_out = total;
     return 0;
 }
+static int sha256_tar_entry(const char *path, long long offset,
+                            long long size, char out[65]) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return -1;
+    if (fseek(file, (long)offset, SEEK_SET) != 0) {
+        fclose(file);
+        return -1;
+    }
+    struct sha256_ctx ctx;
+    sha256_init(&ctx);
+    unsigned char buffer[8192];
+    long long remaining = size;
+    while (remaining > 0) {
+        size_t wanted = remaining > (long long)sizeof(buffer) ?
+            sizeof(buffer) : (size_t)remaining;
+        size_t count = fread(buffer, 1, wanted, file);
+        if (count == 0) {
+            fclose(file);
+            return -1;
+        }
+        sha256_update(&ctx, buffer, count);
+        remaining -= (long long)count;
+    }
+    fclose(file);
+    unsigned char digest[32];
+    sha256_final(&ctx, digest);
+    sha256_hex(digest, out);
+    return 0;
+}
+
 static void load_config(void) {
     strcpy(cfg.repository, DEFAULT_REPOSITORY);
     cfg.ca_file[0] = 0;
@@ -672,6 +702,60 @@ static int decode_base64_file(const char *source, const char *dest, long long ma
         return -1;
     }
     return 0;
+}
+static int append_file(const char *source, FILE *out) {
+    FILE *in = fopen(source, "rb");
+    if (!in) return -1;
+    char buffer[8192];
+    size_t count;
+    int failed = 0;
+    while ((count = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+        if (fwrite(buffer, 1, count, out) != count) {
+            failed = 1;
+            break;
+        }
+    }
+    if (ferror(in)) failed = 1;
+    if (fclose(in) != 0) failed = 1;
+    return failed ? -1 : 0;
+}
+static int download_encoded(const char *url, const char *cache_path, long long encoded_max) {
+    char encoded_url[1600];
+    char encoded_path[1088];
+    snprintf(encoded_url, sizeof(encoded_url), "%s.b64", url);
+    snprintf(encoded_path, sizeof(encoded_path), "%s.b64", cache_path);
+    if (download(encoded_url, encoded_path, encoded_max) == 0) {
+        int result = decode_base64_file(encoded_path, cache_path, MAX_PACKAGE_SIZE);
+        unlink(encoded_path);
+        return result;
+    }
+    FILE *out = fopen(encoded_path, "wb");
+    if (!out) return -1;
+    int parts = 0;
+    int failed = 0;
+    for (int i = 0; i < 100; i++) {
+        char part_url[1616];
+        char part_path[1104];
+        snprintf(part_url, sizeof(part_url), "%s.b64.%02d", url, i);
+        snprintf(part_path, sizeof(part_path), "%s.b64.%02d", cache_path, i);
+        int result = download(part_url, part_path, encoded_max);
+        if (result == -2) break;
+        if (result != 0 || append_file(part_path, out) != 0) {
+            unlink(part_path);
+            failed = 1;
+            break;
+        }
+        unlink(part_path);
+        parts++;
+    }
+    if (fclose(out) != 0) failed = 1;
+    if (failed || parts == 0) {
+        unlink(encoded_path);
+        return -1;
+    }
+    int result = decode_base64_file(encoded_path, cache_path, MAX_PACKAGE_SIZE);
+    unlink(encoded_path);
+    return result;
 }
 static int ensure_dirs(void) {
     if (mkdir_p(DB_DIR, 0755) != 0 || mkdir_p(INSTALLED_DIR, 0755) != 0 ||
@@ -1263,19 +1347,12 @@ static int install_entry(struct index_entry *index, int force) {
     printf("Downloading %s %s from %s\n", index->name, index->version, cfg.repository);
     int download_result = download(url, cache_path, MAX_PACKAGE_SIZE);
     if (download_result == -2) {
-        char encoded_url[1600];
-        char encoded_path[1088];
-        snprintf(encoded_url, sizeof(encoded_url), "%s.b64", url);
-        snprintf(encoded_path, sizeof(encoded_path), "%s.b64", cache_path);
         long long encoded_max = (index->size / 3 + 2) * 4 + index->size / 57 + 4096;
-        if (download(encoded_url, encoded_path, encoded_max) != 0 ||
-            decode_base64_file(encoded_path, cache_path, MAX_PACKAGE_SIZE) != 0) {
+        if (download_encoded(url, cache_path, encoded_max) != 0) {
             fprintf(stderr, "pkg: HTTP error 404 for packages/%s and no usable .b64 fallback\n",
                     index->file);
-            unlink(encoded_path);
             goto done;
         }
-        unlink(encoded_path);
     } else if (download_result != 0) {
         goto done;
     }
@@ -1315,10 +1392,18 @@ static int install_entry(struct index_entry *index, int force) {
             const char *old_hash = have_old ? installed_hash(&old, entry->dest, &old_is_config)
                                             : NULL;
             if (!old_hash && !entry->is_config) {
-                fprintf(stderr, "pkg: %s already exists and is not owned by %s\n",
-                        entry->dest, plan.name);
-                free_plan(&plan);
-                goto done;
+                char current_hash[65];
+                char entry_hash[65];
+                if (sha256_file(entry->dest, current_hash, NULL) != 0 ||
+                    sha256_tar_entry(cache_path, entry->offset, entry->size,
+                                     entry_hash) != 0 ||
+                    strcmp(current_hash, entry_hash) != 0) {
+                    fprintf(stderr, "pkg: %s already exists and is not owned by %s\n",
+                            entry->dest, plan.name);
+                    free_plan(&plan);
+                    goto done;
+                }
+                printf("Adopting identical existing file %s\n", entry->dest);
             }
             if (entry->is_config) {
                 char current_hash[65];

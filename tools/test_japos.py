@@ -262,6 +262,8 @@ class Session:
             (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
             "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
         ]
+        if os.environ.get("JAPOS_GPU") == "1":
+            cmd += ["-device", "virtio-gpu-pci"]
         self.process = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -430,6 +432,39 @@ def ipc_tests(session):
     print("IPC MOUSE TESTS PASSED")
 
 
+def gpu_tests(session):
+    session.command("ls /dev", "gpu0")
+    session.command("ls -l /dev/gpu0", "gpu0")
+    session.command("ls /usr/include/sys", "gpu.h")
+    output = session.command("gpuinfo")
+    session.command("gputest --denied-test", "gpu0 denied without video group")
+    if "present: 1" not in output:
+        if "present: 0" not in output or "fallback: framebuffer" not in output:
+            raise AssertionError("gpuinfo fallback missing: %r" % output)
+        session.command("cat /proc/gpu", "fallback: framebuffer")
+        output = session.command("gputest --frames 5; echo gputest-exit=$?")
+        if "no VirtioGPU device" not in output or "gputest-exit=2" not in output:
+            raise AssertionError("gputest fallback failed: %r" % output)
+        print("GPU TESTS SKIPPED (no virtio-gpu-pci device, fallback verified)")
+        return
+    if "name: virtio-gpu" not in output:
+        raise AssertionError("gpuinfo device missing: %r" % output)
+    session.command("cat /proc/gpu", "name: virtio-gpu")
+    session.command("gputest --frames 30", "gputest: all tests passed", timeout=60)
+    output = session.command("gputest --frames 5 --hold-seconds 10 > /tmp/gputest-hold.log 2>&1 &")
+    hold_pid = background_pid(output)
+    time.sleep(2)
+    session.screenshot()
+    output = session.command("gputest --try-master; echo try-master-exit=$?")
+    if "gpu master busy" not in output or "try-master-exit=4" not in output:
+        raise AssertionError("second gpu master was not refused: %r" % output)
+    session.command("kill %d; sleep 1; cat /tmp/gputest-hold.log" % hold_pid,
+                    "presented 5 frames")
+    session.command("gputest --try-master", "gpu master acquired")
+    session.command("gputest --frames 10", "gputest: all tests passed", timeout=60)
+    print("GPU TESTS PASSED")
+
+
 def wm_tests(session):
     session.command("ls -l /bin/ui", "-rwxr-sr-x")
     session.command("ls /dev", "fb0")
@@ -463,17 +498,39 @@ def wm_tests(session):
     output = session.command("/usr/apps/snake; echo snake-exit=$?")
     if "snake-exit=1" not in output:
         raise AssertionError("snake without WM did not fail cleanly: %r" % output)
+    if os.environ.get("JAPOS_GPU") == "1":
+        output = session.command(
+            "gputest --frames 5 --hold-seconds 10 > /tmp/gputest-wm-hold.log 2>&1 &")
+        hold_pid = background_pid(output)
+        time.sleep(2)
+        output = session.command("/bin/ui < /dev/null > /tmp/ui-busy.log 2>&1 &")
+        busy_ui_pid = background_pid(output)
+        time.sleep(4)
+        output = session.command("cat /tmp/ui-busy.log")
+        if "using framebuffer fallback" not in output or "GPU master unavailable" not in output:
+            raise AssertionError("busy-master WM did not fall back: %r" % output)
+        session.command("kill %d; sleep 1" % busy_ui_pid)
+        session.command("kill %d; sleep 1" % hold_pid)
     output = session.command("/bin/ui < /dev/null > /tmp/ui.log 2>&1 &")
     ui_pid = background_pid(output)
     time.sleep(2)
+    if os.environ.get("JAPOS_GPU") == "1":
+        session.command("cat /tmp/ui.log", "using VirtioGPU")
+    else:
+        session.command("cat /tmp/ui.log", "using framebuffer fallback")
     session.command("cat /proc/ipc", "ui")
     session.command("/tmp/guihello", "guihello-ok")
+    session.command("guibench --frames 5 --windows 2", "guibench: screen=", timeout=60)
     output = session.command("guidemo > /tmp/guidemo.log 2>&1 &")
     demo_pid = background_pid(output)
     time.sleep(2)
     session.command("ps", "guidemo")
     session.screenshot()
     session.command("kill %d; sleep 1" % demo_pid)
+    session.command("gldemo --frames 30 --bench", "backend=libgui-window",
+                    timeout=60)
+    session.command("gldemo --frames 30 --bench", "gldemo: all tests passed",
+                    timeout=60)
     guest_write(session, "/tmp/app-note.txt", ["hello from notes app"])
     output = session.command("/usr/apps/notes /tmp/app-note.txt > /tmp/notes.log 2>&1 &")
     notes_pid = background_pid(output)
@@ -490,6 +547,51 @@ def wm_tests(session):
     session.command("kill %d; sleep 1; echo wm-stopped" % ui_pid, "wm-stopped")
     session.command("cat /tmp/ui.log; echo ui-log-end", "ui-log-end")
     print("WM TESTS PASSED")
+
+
+def gl_tests(session):
+    session.command("ls /usr/lib", "libTinyGL.a")
+    session.command("ls /usr/include/GL", "gl.h")
+    session.command("ls /usr/include", "tgl_japos.h")
+    guest_write(session, "/tmp/glhello.c", [
+        "#include <GL/gl.h>",
+        "#include <gui.h>",
+        "#include <stdio.h>",
+        "#include <tgl_japos.h>",
+        "int main(void) {",
+        "tgl_surface_t *s = tgl_surface_create(320, 240, TGL_SURFACE_OFFSCREEN);",
+        "if (!s) return 2;",
+        "glViewport(0, 0, 320, 240);",
+        "glClearColor(0.1f, 0.2f, 0.4f, 1.0f);",
+        "glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);",
+        "glBegin(GL_TRIANGLES);",
+        "glColor3f(1.0f, 0.5f, 0.2f);",
+        "glVertex3f(-0.6f, -0.6f, 0.0f);",
+        "glVertex3f(0.6f, -0.6f, 0.0f);",
+        "glVertex3f(0.0f, 0.7f, 0.0f);",
+        "glEnd();",
+        "if (tgl_surface_swap_buffers(s) < 0) return 3;",
+        "struct tgl_stats st; tgl_surface_stats(s, &st);",
+        "printf(\"glhello-ok frames=%llu damage=%llu\\n\",",
+        "(unsigned long long)st.frames,",
+        "(unsigned long long)st.damage_pixels);",
+        "tgl_surface_destroy(s); return 0; }",
+    ])
+    session.command("cc /tmp/glhello.c -lgui -lTinyGL -o /tmp/glhello",
+                    timeout=90)
+    session.command("/tmp/glhello", "glhello-ok frames=1")
+    session.command("gldemo --offscreen --frames 30", "backend=cpu",
+                    timeout=60)
+    output = session.command("gldemo --fullscreen --frames 30", timeout=60)
+    if os.environ.get("JAPOS_GPU") == "1":
+        if "backend=virtio-gpu" not in output:
+            raise AssertionError("gldemo fullscreen did not use GPU: %r" % output)
+    else:
+        if "backend=framebuffer" not in output:
+            raise AssertionError("gldemo fullscreen did not fall back: %r" % output)
+    if "gldemo: all tests passed" not in output:
+        raise AssertionError("gldemo fullscreen failed: %r" % output)
+    print("TINYGL TESTS PASSED")
 
 
 def pkg_tests(session, services):
@@ -667,7 +769,9 @@ def first_boot(services):
         session.command("cat /tmp/edit.txt", "edited-text")
         toolchain_tests(session)
         ipc_tests(session)
+        gpu_tests(session)
         wm_tests(session)
+        gl_tests(session)
         pkg_tests(session, services)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")

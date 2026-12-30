@@ -61,6 +61,9 @@ struct gui {
     struct gui_event queue[GUI_EVENT_QUEUE];
     int queue_head;
     int queue_count;
+    int batch_depth;
+    int batch_count;
+    struct gui_msg batch[GUI_BATCH_MAX_RECORDS];
     uint8_t recv_buf[16384];
 };
 
@@ -114,9 +117,9 @@ static int check_window(gui_t *gui, int window) {
     return 0;
 }
 
-static int send_msg(gui_t *gui, const struct gui_msg *msg) {
-    ssize_t sent = ipc_send(gui->fd, msg, sizeof(*msg), 0);
-    if (sent != (ssize_t)sizeof(*msg)) {
+static int send_raw(gui_t *gui, const void *buf, size_t size) {
+    ssize_t sent = ipc_send(gui->fd, buf, size, 0);
+    if (sent != (ssize_t)size) {
         if (sent >= 0) errno = EIO;
         if (errno == EPIPE || errno == ECONNRESET) gui->disconnected = 1;
         return -1;
@@ -124,19 +127,83 @@ static int send_msg(gui_t *gui, const struct gui_msg *msg) {
     return 0;
 }
 
+static int send_msg(gui_t *gui, const struct gui_msg *msg) {
+    return send_raw(gui, msg, sizeof(*msg));
+}
+
+int gui_flush(gui_t *gui) {
+    if (!gui) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (gui->batch_count == 0) return gui->disconnected ? -1 : 0;
+    if (gui->disconnected) {
+        gui->batch_count = 0;
+        errno = ENOTCONN;
+        return -1;
+    }
+    int count = gui->batch_count;
+    gui->batch_count = 0;
+    if (count == 1) return send_msg(gui, &gui->batch[0]);
+    struct gui_msg head;
+    init_msg(&head, GUI_BATCH, 0);
+    head.a = count;
+    memcpy(gui->recv_buf, &head, sizeof(head));
+    memcpy(gui->recv_buf + sizeof(head), gui->batch,
+           (size_t)count * sizeof(struct gui_msg));
+    return send_raw(gui, gui->recv_buf,
+                    sizeof(head) + (size_t)count * sizeof(struct gui_msg));
+}
+
+int gui_begin_batch(gui_t *gui) {
+    if (check_gui(gui) < 0) return -1;
+    gui->batch_depth++;
+    return 0;
+}
+
+int gui_end_batch(gui_t *gui) {
+    if (!gui) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (gui->batch_depth > 0) gui->batch_depth--;
+    if (gui->batch_depth == 0) return gui_flush(gui);
+    return 0;
+}
+
+static int queue_msg(gui_t *gui, const struct gui_msg *msg) {
+    if (gui->batch_count >= GUI_BATCH_MAX_RECORDS && gui_flush(gui) < 0) return -1;
+    gui->batch[gui->batch_count++] = *msg;
+    return 0;
+}
+
+static void fill_fields(struct gui_msg *msg, int type, int window, int a, int b,
+                        int c, int d, int e, gui_color_t color, gui_color_t color2,
+                        const char *text) {
+    init_msg(msg, type, window);
+    msg->a = a;
+    msg->b = b;
+    msg->c = c;
+    msg->d = d;
+    msg->e = e;
+    msg->color = color;
+    msg->color2 = color2;
+    copy_text(msg->text, text);
+}
+
 static int send_fields(gui_t *gui, int type, int window, int a, int b, int c,
                        int d, int e, gui_color_t color, gui_color_t color2,
                        const char *text) {
     struct gui_msg msg;
-    init_msg(&msg, type, window);
-    msg.a = a;
-    msg.b = b;
-    msg.c = c;
-    msg.d = d;
-    msg.e = e;
-    msg.color = color;
-    msg.color2 = color2;
-    copy_text(msg.text, text);
+    fill_fields(&msg, type, window, a, b, c, d, e, color, color2, text);
+    return queue_msg(gui, &msg);
+}
+
+static int send_fields_direct(gui_t *gui, int type, int window, int a, int b,
+                              int c, int d, int e, gui_color_t color,
+                              gui_color_t color2, const char *text) {
+    struct gui_msg msg;
+    fill_fields(&msg, type, window, a, b, c, d, e, color, color2, text);
     return send_msg(gui, &msg);
 }
 
@@ -266,7 +333,7 @@ gui_t *gui_connect(const char *app_name) {
         return NULL;
     }
     const char *name = app_name && app_name[0] ? app_name : "app";
-    if (send_fields(gui, GUI_HELLO, 0, 0, 0, 0, 0, 0, 0, 0, name) < 0) {
+    if (send_fields_direct(gui, GUI_HELLO, 0, 0, 0, 0, 0, 0, 0, 0, name) < 0) {
         int saved = errno;
         fprintf(stderr, "gui_connect: cannot greet window manager: %s\n",
                 strerror(saved));
@@ -316,6 +383,7 @@ gui_t *gui_connect(const char *app_name) {
 
 void gui_disconnect(gui_t *gui) {
     if (!gui) return;
+    if (!gui->disconnected) gui_flush(gui);
     if (!gui->disconnected) {
         for (int i = 0; i < GUI_MAX_WINDOWS; i++) {
             if (gui->windows[i].used) {
@@ -365,7 +433,8 @@ int gui_create_window(gui_t *gui, const char *title, int width, int height,
         errno = ENOSPC;
         return -1;
     }
-    if (send_fields(gui, GUI_CREATE_WINDOW, 0, width, height, 0, 0, 0, 0, 0,
+    if (gui_flush(gui) < 0) return -1;
+    if (send_fields_direct(gui, GUI_CREATE_WINDOW, 0, width, height, 0, 0, 0, 0, 0,
                     title ? title : "") < 0)
         return -1;
     int64_t deadline = now_ms() + GUI_HANDSHAKE_TIMEOUT_MS;
@@ -420,9 +489,11 @@ int gui_destroy_window(gui_t *gui, int window) {
         return -1;
     }
     int result = 0;
-    if (!gui->disconnected)
+    if (!gui->disconnected) {
         result = send_fields(gui, GUI_DESTROY_WINDOW, window, 0, 0, 0, 0, 0,
                              0, 0, NULL);
+        if (result == 0 && gui->batch_depth == 0) result = gui_flush(gui);
+    }
     entry->used = 0;
     return result;
 }
@@ -540,7 +611,8 @@ int gui_draw_image_rgba(gui_t *gui, int window, int x, int y, int width,
         errno = EINVAL;
         return -1;
     }
-    if (send_fields(gui, GUI_IMAGE_BEGIN, window, x, y, width, height,
+    if (gui_flush(gui) < 0) return -1;
+    if (send_fields_direct(gui, GUI_IMAGE_BEGIN, window, x, y, width, height,
                     (int)bytes, 0, 0, NULL) < 0)
         return -1;
     int64_t offset = 0;
@@ -678,7 +750,41 @@ int gui_draw_image_file(gui_t *gui, int window, const char *path, int x, int y,
 
 int gui_present(gui_t *gui, int window) {
     if (check_window(gui, window) < 0) return -1;
-    return send_fields(gui, GUI_PRESENT, window, 0, 0, 0, 0, 0, 0, 0, NULL);
+    if (send_fields(gui, GUI_PRESENT, window, 0, 0, 0, 0, 0, 0, 0, NULL) < 0)
+        return -1;
+    if (gui->batch_depth == 0) return gui_flush(gui);
+    return 0;
+}
+
+int gui_sync(gui_t *gui) {
+    if (check_gui(gui) < 0) return -1;
+    if (gui_flush(gui) < 0) return -1;
+    if (send_fields_direct(gui, GUI_SYNC, 0, 0, 0, 0, 0, 0, 0, 0, NULL) < 0)
+        return -1;
+    int64_t deadline = now_ms() + GUI_HANDSHAKE_TIMEOUT_MS;
+    for (;;) {
+        int64_t left = deadline - now_ms();
+        if (left <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        struct gui_msg msg;
+        int result = recv_msg(gui, (int)left, &msg);
+        if (result == 0) continue;
+        if (result < 0) return -1;
+        if (msg.type == GUI_SYNC_ACK) return 0;
+        if (msg.type == GUI_WELCOME) {
+            gui->screen_width = msg.a;
+            gui->screen_height = msg.b;
+            continue;
+        }
+        if (msg.type == GUI_WINDOW_CREATED) {
+            handle_created_orphan(gui, &msg);
+            continue;
+        }
+        struct gui_event event;
+        if (decode_event(&msg, &event)) queue_event(gui, &event);
+    }
 }
 
 static int check_widget(gui_t *gui, int window, int id) {
@@ -732,6 +838,10 @@ int gui_poll_event(gui_t *gui, struct gui_event *event, int timeout_ms) {
     }
     memset(event, 0, sizeof(*event));
     event->type = GUI_EV_NONE;
+    if (gui_flush(gui) < 0 && gui->queue_count == 0) {
+        event->type = GUI_EV_DISCONNECTED;
+        return -1;
+    }
     if (gui->queue_count > 0) {
         *event = gui->queue[gui->queue_head];
         gui->queue_head = (gui->queue_head + 1) % GUI_EVENT_QUEUE;
@@ -766,6 +876,10 @@ int gui_poll_event(gui_t *gui, struct gui_event *event, int timeout_ms) {
         }
         if (msg.type == GUI_WINDOW_CREATED) {
             handle_created_orphan(gui, &msg);
+            if (deadline >= 0 && now_ms() >= deadline) return 0;
+            continue;
+        }
+        if (msg.type == GUI_SYNC_ACK) {
             if (deadline >= 0 && now_ms() >= deadline) return 0;
             continue;
         }

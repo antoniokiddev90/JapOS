@@ -15,6 +15,9 @@ cp userland/chibicc/include/*.h "$stage/bin/include/"
 cp -R userland/libc/include/. "$stage/usr/include/"
 cp build/crt0.o build/libc.a "$stage/usr/lib/"
 if [ -f build/libgui.a ]; then cp build/libgui.a "$stage/usr/lib/"; fi
+if [ -f build/libTinyGL.a ]; then cp build/libTinyGL.a "$stage/usr/lib/"; fi
+mkdir -p "$stage/usr/include/GL"
+cp userland/tinygl/include/GL/gl.h userland/tinygl/include/GL/oscontext.h "$stage/usr/include/GL/"
 if [ -f userland/gui/gui_protocol.h ]; then cp userland/gui/gui_protocol.h "$stage/usr/include/"; fi
 if [ -d share/icons ]; then cp -R share/icons/. "$stage/usr/share/icons/"; fi
 if [ -d share/wallpapers ]; then cp -R share/wallpapers/. "$stage/usr/share/wallpapers/"; fi

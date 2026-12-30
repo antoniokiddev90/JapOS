@@ -73,3 +73,44 @@ The vendored upstream header is unmodified. JapOS adds its own
 documentation in userland/stb/README.md and selects configuration
 through the header's own defines at the include site. Those JapOS
 additions are licensed under the MIT License.
+
+TinyGL 0.4.1
+------------
+Copyright (c) 1997-2022 Fabrice Bellard
+
+JapOS includes TinyGL 0.4.1 in userland/tinygl, a small software
+implementation of a subset of OpenGL. TinyGL 0.4.1 is licensed under
+the MIT License. The complete upstream license text is preserved in
+userland/tinygl/LICENSE, and the copyright and permission notices in
+the upstream source files are preserved unchanged.
+
+Upstream: https://bellard.org/TinyGL/
+Release archive: TinyGL-0.4.1.tar.gz
+SHA-256: b314f019a778d583a3778cb14bcc2a57626a8f866cbed0693705bb1bb785b16f
+
+The vendored upstream include and src files are unmodified. JapOS adds
+its own surface, damage conversion and VirtioGPU/framebuffer present
+glue in userland/tinygl/glue and userland/gui/gui_tgl.c, licensed under
+the MIT License. The X11 GLX and NanoX layers are present in the tree
+but are not compiled.
+
+SDL 2.32.10
+-----------
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
+
+The sdl2-lib pkg package includes SDL 2.32.10, the last release of
+the real SDL2 line, pinned as the fixed SDL2 version for JapOS.
+SDL is licensed under the zlib License. The complete upstream
+license text is preserved in the package as licenses/SDL.txt and
+in the package source tree under upstream/LICENSE.txt, and the
+copyright and permission notices in the upstream source files are
+preserved unchanged.
+
+Upstream release: https://www.libsdl.org/release/SDL2-2.32.10.tar.gz
+Release archive: SDL2-2.32.10.tar.gz
+SHA-256: 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+
+The vendored upstream include and src files for the minimal
+configuration are unmodified. JapOS adds its own platform
+configuration header, video driver and timer glue and the sdldemo
+program in the package source tree, licensed under the MIT License.

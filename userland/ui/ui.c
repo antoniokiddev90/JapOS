@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fb.h>
+#include <sys/gpu.h>
+#include <sys/ioctl.h>
 #include <sys/ipc.h>
 #include <sys/mouse.h>
 #include <sys/stat.h>
@@ -107,6 +109,7 @@ struct client {
     int used;
     int fd;
     int hello;
+    int sync_pending;
     char name[128];
 };
 
@@ -134,6 +137,9 @@ struct window {
     int img_total;
     int img_got;
     uint8_t *img_buf;
+    int img_capacity;
+    struct rect damage;
+    int damage_valid;
 };
 
 struct launch {
@@ -146,10 +152,23 @@ struct launch {
 static int screen_w = 1024;
 static int screen_h = 768;
 static int fb_fd = -1;
+static int fb_w = 1024;
+static int fb_h = 768;
+static int gpu_fd = -1;
+static int gpu_active;
+static int gpu_hw_cursor;
+static uint32_t gpu_buffers[2];
+static uint32_t gpu_cursor_buffer;
+static int gpu_front;
+static struct rect gpu_damage[2][MAX_DIRTY];
+static int gpu_damage_count[2];
+static int force_cpu;
 static int mouse_fd = -1;
 static int listen_fd = -1;
 static uint32_t *backbuffer;
 static uint32_t *wallpaper_px;
+static uint32_t *base_layer;
+static int base_dirty = 1;
 static char wallpaper_name[256];
 static struct canvas screen_canvas;
 static struct rect dirty[MAX_DIRTY];
@@ -194,6 +213,20 @@ static struct launch launches[MAX_LAUNCHES];
 static int clock_minute = -1;
 static int caret_on = 1;
 static long caret_next_ms;
+static int ui_stats;
+static unsigned long long stat_presents;
+static unsigned long long stat_compose_calls;
+static unsigned long long stat_compose_ns;
+static unsigned long long stat_present_ns;
+static unsigned long long stat_dirty_pixels;
+static unsigned long long stat_blit_rects;
+static unsigned long long stat_cursor_moves;
+static unsigned long long stat_compose_pixels;
+static unsigned long long stat_gpu_writes;
+static unsigned long long stat_gpu_flips;
+static unsigned long long stat_gpu_bytes;
+static unsigned long long stat_batch_messages;
+static unsigned long long stat_batch_records;
 static char home_dir[256] = "/home/user";
 
 static int clampi(int v, int lo, int hi) {
@@ -214,6 +247,13 @@ static long now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static unsigned long long now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ULL +
+           (unsigned long long)ts.tv_nsec;
 }
 
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -270,13 +310,19 @@ static int text_width(const char *s, int scale) {
     return n * 8 * scale;
 }
 
+static int div255(int value) {
+    int adjusted = value + 128;
+    return (adjusted + (adjusted >> 8)) >> 8;
+}
+
 static uint32_t blend_px(uint32_t dst, uint32_t src, int alpha) {
     if (alpha <= 0) return dst;
     if (alpha >= 255) return src & 0xffffffu;
-    int r = (int)((src >> 16) & 0xff) * alpha + (int)((dst >> 16) & 0xff) * (255 - alpha);
-    int g = (int)((src >> 8) & 0xff) * alpha + (int)((dst >> 8) & 0xff) * (255 - alpha);
-    int b = (int)(src & 0xff) * alpha + (int)(dst & 0xff) * (255 - alpha);
-    return (uint32_t)((r / 255) << 16) | (uint32_t)((g / 255) << 8) | (uint32_t)(b / 255);
+    int inv = 255 - alpha;
+    int r = div255((int)((src >> 16) & 0xff) * alpha + (int)((dst >> 16) & 0xff) * inv);
+    int g = div255((int)((src >> 8) & 0xff) * alpha + (int)((dst >> 8) & 0xff) * inv);
+    int b = div255((int)(src & 0xff) * alpha + (int)(dst & 0xff) * inv);
+    return (uint32_t)(r << 16) | (uint32_t)(g << 8) | (uint32_t)b;
 }
 
 static int color_alpha(uint32_t color) {
@@ -293,6 +339,15 @@ static void canvas_clip(struct canvas *c, int x0, int y0, int x1, int y1) {
 
 static void canvas_full_clip(struct canvas *c) {
     canvas_clip(c, 0, 0, c->w, c->h);
+}
+
+static void canvas_clip_intersect(struct canvas *c, int x0, int y0, int x1, int y1) {
+    c->cx0 = maxi(c->cx0, clampi(x0, 0, c->w));
+    c->cy0 = maxi(c->cy0, clampi(y0, 0, c->h));
+    c->cx1 = mini(c->cx1, clampi(x1, 0, c->w));
+    c->cy1 = mini(c->cy1, clampi(y1, 0, c->h));
+    if (c->cx1 < c->cx0) c->cx1 = c->cx0;
+    if (c->cy1 < c->cy0) c->cy1 = c->cy0;
 }
 
 static void put_px(struct canvas *c, int x, int y, uint32_t color) {
@@ -345,32 +400,82 @@ static int in_round_rect(int px, int py, int x, int y, int w, int h, int r) {
     return dx * dx + dy * dy <= r * r;
 }
 
+static int isqrt_int(int value) {
+    int root = 0;
+    int bit = 1 << 30;
+    while (bit > value) bit >>= 2;
+    while (bit) {
+        if (value >= root + bit) {
+            value -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    return root;
+}
+
 static void round_rect(struct canvas *c, int x, int y, int w, int h, int r, uint32_t color) {
-    int x0 = maxi(x, c->cx0);
+    if (w <= 0 || h <= 0) return;
+    r = mini(r, mini(w, h) / 2);
     int y0 = maxi(y, c->cy0);
-    int x1 = mini(x + w, c->cx1);
     int y1 = mini(y + h, c->cy1);
     for (int yy = y0; yy < y1; yy++) {
-        for (int xx = x0; xx < x1; xx++) {
-            if (in_round_rect(xx, yy, x, y, w, h, r)) put_px(c, xx, yy, color);
+        int inset = 0;
+        if (r > 0 && yy < y + r) {
+            int dy = (y + r - 1) - yy;
+            inset = r - isqrt_int(r * r - dy * dy);
+        } else if (r > 0 && yy >= y + h - r) {
+            int dy = yy - (y + h - r);
+            inset = r - isqrt_int(r * r - dy * dy);
         }
+        fill_rect(c, x + inset, yy, w - inset * 2, 1, color);
+    }
+}
+
+static int round_rect_inset(int yy, int y, int h, int r) {
+    if (r <= 0) return 0;
+    if (yy < y + r) {
+        int dy = (y + r - 1) - yy;
+        return r - isqrt_int(r * r - dy * dy);
+    }
+    if (yy >= y + h - r) {
+        int dy = yy - (y + h - r);
+        return r - isqrt_int(r * r - dy * dy);
+    }
+    return 0;
+}
+
+static void round_rect_band(struct canvas *c, int x, int y, int w, int h, int r,
+                            int thickness, uint32_t color) {
+    if (w <= 0 || h <= 0 || thickness <= 0) return;
+    r = mini(r, mini(w, h) / 2);
+    int inner_w = w - thickness * 2;
+    int inner_h = h - thickness * 2;
+    int inner_r = r > thickness ? r - thickness : 0;
+    int y0 = maxi(y, c->cy0);
+    int y1 = mini(y + h, c->cy1);
+    for (int yy = y0; yy < y1; yy++) {
+        int inset = round_rect_inset(yy, y, h, r);
+        int outer_x0 = x + inset;
+        int outer_x1 = x + w - inset;
+        if (inner_w <= 0 || inner_h <= 0 || yy < y + thickness ||
+            yy >= y + h - thickness) {
+            fill_rect(c, outer_x0, yy, outer_x1 - outer_x0, 1, color);
+            continue;
+        }
+        int inner_inset = round_rect_inset(yy, y + thickness, inner_h, inner_r);
+        int inner_x0 = x + thickness + inner_inset;
+        int inner_x1 = x + w - thickness - inner_inset;
+        fill_rect(c, outer_x0, yy, inner_x0 - outer_x0, 1, color);
+        fill_rect(c, inner_x1, yy, outer_x1 - inner_x1, 1, color);
     }
 }
 
 static void round_rect_border(struct canvas *c, int x, int y, int w, int h, int r,
                               uint32_t color) {
-    int x0 = maxi(x, c->cx0);
-    int y0 = maxi(y, c->cy0);
-    int x1 = mini(x + w, c->cx1);
-    int y1 = mini(y + h, c->cy1);
-    for (int yy = y0; yy < y1; yy++) {
-        for (int xx = x0; xx < x1; xx++) {
-            if (in_round_rect(xx, yy, x, y, w, h, r) &&
-                !in_round_rect(xx, yy, x + 1, y + 1, w - 2, h - 2, r > 0 ? r - 1 : 0)) {
-                put_px(c, xx, yy, color);
-            }
-        }
-    }
+    round_rect_band(c, x, y, w, h, r, 1, color);
 }
 
 static void draw_line(struct canvas *c, int x1, int y1, int x2, int y2, uint32_t color) {
@@ -398,11 +503,9 @@ static void draw_circle(struct canvas *c, int cx, int cy, int r, int filled, uin
     if (r < 0) return;
     if (filled) {
         for (int yy = cy - r; yy <= cy + r; yy++) {
-            for (int xx = cx - r; xx <= cx + r; xx++) {
-                int dx = xx - cx;
-                int dy = yy - cy;
-                if (dx * dx + dy * dy <= r * r) put_px(c, xx, yy, color);
-            }
+            int dy = yy - cy;
+            int dx = isqrt_int(r * r - dy * dy);
+            fill_rect(c, cx - dx, yy, dx * 2 + 1, 1, color);
         }
         return;
     }
@@ -441,11 +544,29 @@ static void draw_text(struct canvas *c, int x, int y, const char *s, int scale, 
             continue;
         }
         int glyph = cp >= 0 && cp < 256 ? cp : '?';
-        for (int row = 0; row < 16; row++) {
-            uint8_t bits = ui_font8x16[glyph][row];
-            for (int col = 0; col < 8; col++) {
-                if (bits & (0x80 >> col)) {
-                    fill_rect(c, cx + col * scale, y + row * scale, scale, scale, color);
+        if (scale == 1) {
+            int alpha = color_alpha(color);
+            for (int row = 0; row < 16; row++) {
+                int yy = y + row;
+                if (yy < c->cy0 || yy >= c->cy1) continue;
+                uint8_t bits = ui_font8x16[glyph][row];
+                uint32_t *dst = &c->px[yy * c->stride];
+                for (int col = 0; col < 8; col++) {
+                    int xx = cx + col;
+                    if ((bits & (0x80 >> col)) && xx >= c->cx0 && xx < c->cx1) {
+                        dst[xx] = alpha >= 255 ? (color & 0xffffffu)
+                                               : blend_px(dst[xx], color, alpha);
+                    }
+                }
+            }
+        } else {
+            for (int row = 0; row < 16; row++) {
+                uint8_t bits = ui_font8x16[glyph][row];
+                for (int col = 0; col < 8; col++) {
+                    if (bits & (0x80 >> col)) {
+                        fill_rect(c, cx + col * scale, y + row * scale, scale, scale,
+                                  color);
+                    }
                 }
             }
         }
@@ -487,8 +608,58 @@ static void draw_image_scaled(struct canvas *c, const struct image *img, int x, 
     }
 }
 
+static struct rect rect_intersection(struct rect a, struct rect b) {
+    struct rect r;
+    r.x = maxi(a.x, b.x);
+    r.y = maxi(a.y, b.y);
+    r.w = mini(a.x + a.w, b.x + b.w) - r.x;
+    r.h = mini(a.y + a.h, b.y + b.h) - r.y;
+    if (r.w < 0) r.w = 0;
+    if (r.h < 0) r.h = 0;
+    return r;
+}
+
+static int rects_touch(struct rect a, struct rect b) {
+    return a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h &&
+           b.y <= a.y + a.h;
+}
+
+static struct rect rect_union(struct rect a, struct rect b) {
+    struct rect r;
+    r.x = mini(a.x, b.x);
+    r.y = mini(a.y, b.y);
+    r.w = maxi(a.x + a.w, b.x + b.w) - r.x;
+    r.h = maxi(a.y + a.h, b.y + b.h) - r.y;
+    return r;
+}
+
+static int merge_rects(struct rect *rects, int count) {
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int i = 0; i < count && !changed; i++) {
+            for (int j = i + 1; j < count; j++) {
+                if (!rects_touch(rects[i], rects[j])) continue;
+                rects[i] = rect_union(rects[i], rects[j]);
+                rects[j] = rects[--count];
+                changed = 1;
+                break;
+            }
+        }
+    }
+    long area = 0;
+    for (int i = 0; i < count; i++) area += (long)rects[i].w * rects[i].h;
+    if (count > 1 && area > (long)screen_w * screen_h * 7 / 10) {
+        rects[0].x = 0;
+        rects[0].y = 0;
+        rects[0].w = screen_w;
+        rects[0].h = screen_h;
+        return 1;
+    }
+    return count;
+}
+
 static void invalidate_rect(int x, int y, int w, int h) {
-    scene_dirty = 1;
     if (w <= 0 || h <= 0) return;
     struct rect r;
     r.x = clampi(x, 0, screen_w);
@@ -496,6 +667,13 @@ static void invalidate_rect(int x, int y, int w, int h) {
     r.w = clampi(x + w, 0, screen_w) - r.x;
     r.h = clampi(y + h, 0, screen_h) - r.y;
     if (r.w <= 0 || r.h <= 0) return;
+    scene_dirty = 1;
+    for (int i = 0; i < dirty_count; i++) {
+        if (rects_touch(dirty[i], r)) {
+            dirty[i] = rect_union(dirty[i], r);
+            return;
+        }
+    }
     if (dirty_count >= MAX_DIRTY) {
         struct rect full = {0, 0, screen_w, screen_h};
         dirty[0] = full;
@@ -510,11 +688,31 @@ static void invalidate_full(void) {
     invalidate_rect(0, 0, screen_w, screen_h);
 }
 
-static void invalidate_window(struct window *win) {
+static void invalidate_taskbar(void) {
+    invalidate_rect(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+}
+
+static void invalidate_window_frame(struct window *win) {
     if (!win) return;
     invalidate_rect(win->x - 16, win->y - 8, win->cw + WIN_PAD * 2 + 32,
                     win->ch + TITLE_H + WIN_PAD + 24);
-    invalidate_rect(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+}
+
+static void invalidate_window_title(struct window *win) {
+    if (!win) return;
+    invalidate_rect(win->x - 4, win->y - 4, win->cw + WIN_PAD * 2 + 8, TITLE_H + 8);
+}
+
+static void invalidate_window(struct window *win) {
+    if (!win) return;
+    invalidate_window_frame(win);
+    invalidate_taskbar();
+}
+
+static void invalidate_widget_rect(struct window *win, struct widget *widget) {
+    if (!win || !widget) return;
+    invalidate_rect(win->x + WIN_PAD + widget->x - 3,
+                    win->y + TITLE_H + widget->y - 3, widget->w + 6, widget->h + 6);
 }
 
 static uint8_t *read_file(const char *path, long *size_out) {
@@ -634,11 +832,45 @@ static const struct image *get_icon(const char *name) {
     return entry->img.px ? &entry->img : NULL;
 }
 
+struct scaled_icon {
+    const uint32_t *source;
+    int size;
+    struct image img;
+};
+
+static struct scaled_icon scaled_icons[128];
+static int scaled_icon_count;
+
+static const struct image *get_scaled_icon(const struct image *img, int size) {
+    for (int i = 0; i < scaled_icon_count; i++) {
+        if (scaled_icons[i].source == img->px && scaled_icons[i].size == size) {
+            return &scaled_icons[i].img;
+        }
+    }
+    if (scaled_icon_count >= 128) return img;
+    struct scaled_icon *entry = &scaled_icons[scaled_icon_count];
+    entry->img.px = malloc((size_t)size * (size_t)size * sizeof(uint32_t));
+    if (!entry->img.px) return img;
+    entry->source = img->px;
+    entry->size = size;
+    entry->img.w = size;
+    entry->img.h = size;
+    for (int yy = 0; yy < size; yy++) {
+        int sy = yy * img->h / size;
+        for (int xx = 0; xx < size; xx++) {
+            int sx = xx * img->w / size;
+            entry->img.px[yy * size + xx] = img->px[sy * img->w + sx];
+        }
+    }
+    scaled_icon_count++;
+    return &entry->img;
+}
+
 static void draw_icon_or_glyph(struct canvas *c, const char *name, int x, int y, int size,
                                const char *glyph) {
     const struct image *img = get_icon(name);
     if (img) {
-        draw_image_scaled(c, img, x, y, size, size);
+        draw_image_scaled(c, get_scaled_icon(img, size), x, y, size, size);
         return;
     }
     round_rect(c, x, y, size, size, size / 5, COL_ACCENT);
@@ -800,8 +1032,12 @@ static void load_wallpaper_from_config(void) {
     read_config_wallpaper("/etc/ui.conf", name, sizeof(name));
     snprintf(path, sizeof(path), "%s/.config/ui.conf", home_dir);
     read_config_wallpaper(path, name, sizeof(name));
-    if (name[0] && load_wallpaper_named(name) == 0) return;
+    if (name[0] && load_wallpaper_named(name) == 0) {
+        base_dirty = 1;
+        return;
+    }
     render_gradient_wallpaper();
+    base_dirty = 1;
     wallpaper_name[0] = 0;
 }
 
@@ -876,6 +1112,7 @@ static void cycle_wallpaper(void) {
     for (int step = 1; step <= count; step++) {
         const char *candidate = names[(index + step) % count];
         if (load_wallpaper_named(candidate) == 0) {
+            base_dirty = 1;
             persist_wallpaper(candidate);
             invalidate_full();
             return;
@@ -1137,13 +1374,17 @@ static void set_focused(struct window *win) {
     focused_window = win;
     if (old && old->used) {
         send_msg(old->client, GUI_EVENT_FOCUS, old->id, 0, 0, 0, 0, 0, NULL);
-        invalidate_window(old);
+        invalidate_window_title(old);
+        invalidate_rect(old->x - 4, old->y - 4, old->cw + WIN_PAD * 2 + 8,
+                        old->ch + TITLE_H + WIN_PAD + 8);
     }
     if (win && win->used) {
         send_msg(win->client, GUI_EVENT_FOCUS, win->id, 1, 0, 0, 0, 0, NULL);
-        invalidate_window(win);
+        invalidate_window_title(win);
+        invalidate_rect(win->x - 4, win->y - 4, win->cw + WIN_PAD * 2 + 8,
+                        win->ch + TITLE_H + WIN_PAD + 8);
     }
-    invalidate_rect(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+    invalidate_taskbar();
 }
 
 static void update_focus(void) {
@@ -1241,6 +1482,22 @@ static void send_widget_text(struct window *win, struct widget *widget, int ente
              0, 0, 0, 0, widget->text);
 }
 
+static void mark_window_damage(struct window *win, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    struct rect r;
+    r.x = clampi(x, 0, win->cw);
+    r.y = clampi(y, 0, win->ch);
+    r.w = clampi(x + w, 0, win->cw) - r.x;
+    r.h = clampi(y + h, 0, win->ch) - r.y;
+    if (r.w <= 0 || r.h <= 0) return;
+    if (!win->damage_valid) {
+        win->damage = r;
+        win->damage_valid = 1;
+    } else {
+        win->damage = rect_union(win->damage, r);
+    }
+}
+
 static struct canvas window_canvas(struct window *win) {
     struct canvas c;
     c.px = win->content;
@@ -1251,12 +1508,12 @@ static struct canvas window_canvas(struct window *win) {
     return c;
 }
 
-static int handle_client_message(struct client *client, const uint8_t *buf, ssize_t size) {
+static int handle_single_message(struct client *client, const uint8_t *buf, ssize_t size) {
     if (size < (ssize_t)sizeof(struct gui_msg)) return -1;
     struct gui_msg msg;
     memcpy(&msg, buf, sizeof(msg));
     if (msg.magic != GUI_MAGIC || msg.version != GUI_PROTOCOL_VERSION) return -1;
-    if (msg.type < GUI_HELLO || msg.type > GUI_IMAGE_DATA) return -1;
+    if (msg.type < GUI_HELLO || msg.type > GUI_SYNC) return -1;
     if (msg.type != GUI_IMAGE_DATA && size != (ssize_t)sizeof(struct gui_msg)) return -1;
     char text[128];
     sanitize_text(text, sizeof(text), msg.text, sizeof(msg.text));
@@ -1264,8 +1521,12 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
     if (msg.type == GUI_HELLO) {
         if (client->hello) return -1;
         client->hello = 1;
-        copy_str(client->name, sizeof(client->name), text[0] ? text : "Aplicativo");
+        copy_str(client->name, sizeof(client->name), text[0] ? text : "Application");
         send_msg(client, GUI_WELCOME, 0, screen_w, screen_h, 0, 0, 0, NULL);
+        return 0;
+    }
+    if (msg.type == GUI_SYNC) {
+        client->sync_pending = 1;
         return 0;
     }
     if (msg.type == GUI_CREATE_WINDOW) {
@@ -1281,21 +1542,25 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
     switch (msg.type) {
     case GUI_SET_ICON:
         copy_str(win->icon, sizeof(win->icon), text[0] ? text : "app");
-        invalidate_window(win);
+        invalidate_window_title(win);
+        invalidate_taskbar();
         break;
     case GUI_DESTROY_WINDOW:
         destroy_window(win);
         break;
     case GUI_SET_TITLE:
         copy_str(win->title, sizeof(win->title), text[0] ? text : "Window");
-        invalidate_window(win);
+        invalidate_window_title(win);
+        invalidate_taskbar();
         break;
     case GUI_CLEAR:
         fill_rect(&c, 0, 0, win->cw, win->ch, msg.color);
+        mark_window_damage(win, 0, 0, win->cw, win->ch);
         break;
     case GUI_FILL_RECT:
         if (msg.c < 0 || msg.d < 0) return -1;
         fill_rect(&c, msg.a, msg.b, msg.c, msg.d, msg.color);
+        mark_window_damage(win, msg.a, msg.b, msg.c, msg.d);
         break;
     case GUI_ROUND_RECT:
         if (msg.c < 0 || msg.d < 0 || msg.e < 0) return -1;
@@ -1303,20 +1568,31 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
         if (msg.color2 != 0) {
             round_rect_border(&c, msg.a, msg.b, msg.c, msg.d, msg.e, msg.color2);
         }
+        mark_window_damage(win, msg.a, msg.b, msg.c, msg.d);
         break;
     case GUI_LINE:
         draw_line(&c, msg.a, msg.b, msg.c, msg.d, msg.color);
+        mark_window_damage(win, mini(msg.a, msg.c), mini(msg.b, msg.d),
+                           abs(msg.c - msg.a) + 1, abs(msg.d - msg.b) + 1);
         break;
     case GUI_CIRCLE:
         if (msg.c < 0 || msg.c > 2000) return -1;
         draw_circle(&c, msg.a, msg.b, msg.c, msg.d != 0, msg.color);
+        mark_window_damage(win, msg.a - msg.c, msg.b - msg.c, msg.c * 2 + 1,
+                           msg.c * 2 + 1);
         break;
     case GUI_TEXT:
         if (msg.c < 1 || msg.c > 4) return -1;
         draw_text(&c, msg.a, msg.b, text, msg.c, msg.color);
+        mark_window_damage(win, msg.a, msg.b, text_width(text, msg.c), 16 * msg.c);
         break;
     case GUI_PRESENT:
-        invalidate_rect(window_content_x(win), window_content_y(win), win->cw, win->ch);
+        if (win->damage_valid) {
+            invalidate_rect(window_content_x(win) + win->damage.x,
+                            window_content_y(win) + win->damage.y, win->damage.w,
+                            win->damage.h);
+            win->damage_valid = 0;
+        }
         break;
     case GUI_BUTTON:
     case GUI_TEXTBOX:
@@ -1332,6 +1608,7 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
         }
         if (!widget) return -1;
         int is_new = !widget->used || widget->type != msg.type;
+        if (widget->used) invalidate_widget_rect(win, widget);
         memset(widget, 0, sizeof(*widget));
         widget->used = 1;
         widget->id = msg.a;
@@ -1351,15 +1628,13 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
         copy_str(widget->text, sizeof(widget->text), text);
         widget->cursor = (int)strlen(widget->text);
         if (is_new && win->focused_widget == widget->id) win->focused_widget = -1;
-        invalidate_rect(window_content_x(win) + widget->x, window_content_y(win) + widget->y,
-                        widget->w, widget->h);
+        invalidate_widget_rect(win, widget);
         break;
     }
     case GUI_WIDGET_REMOVE: {
         struct widget *widget = find_widget(win, msg.a);
         if (widget) {
-            invalidate_rect(window_content_x(win) + widget->x,
-                            window_content_y(win) + widget->y, widget->w, widget->h);
+            invalidate_widget_rect(win, widget);
             if (win->focused_widget == msg.a) win->focused_widget = -1;
             memset(widget, 0, sizeof(*widget));
         }
@@ -1370,9 +1645,12 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
             return -1;
         }
         if (msg.e != msg.c * msg.d * 4) return -1;
-        free(win->img_buf);
-        win->img_buf = malloc((size_t)msg.e);
-        if (!win->img_buf) return -1;
+        if (msg.e > win->img_capacity) {
+            uint8_t *buf = realloc(win->img_buf, (size_t)msg.e);
+            if (!buf) return -1;
+            win->img_buf = buf;
+            win->img_capacity = msg.e;
+        }
         win->img_active = 1;
         win->img_x = msg.a;
         win->img_y = msg.b;
@@ -1396,8 +1674,7 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
                     if (p[3] != 0) put_px(&c, win->img_x + x, win->img_y + y, color);
                 }
             }
-            free(win->img_buf);
-            win->img_buf = NULL;
+            mark_window_damage(win, win->img_x, win->img_y, win->img_w, win->img_h);
             win->img_active = 0;
         }
         break;
@@ -1408,9 +1685,37 @@ static int handle_client_message(struct client *client, const uint8_t *buf, ssiz
     return 0;
 }
 
+static int handle_client_message(struct client *client, const uint8_t *buf, ssize_t size) {
+    if (size < (ssize_t)sizeof(struct gui_msg)) return -1;
+    struct gui_msg head;
+    memcpy(&head, buf, sizeof(head));
+    if (head.type != GUI_BATCH) return handle_single_message(client, buf, size);
+    if (head.magic != GUI_MAGIC || head.version != GUI_PROTOCOL_VERSION) return -1;
+    if (!client->hello) return -1;
+    int count = head.a;
+    if (count < 1 || count > GUI_BATCH_MAX_RECORDS) return -1;
+    if (size != (ssize_t)(sizeof(struct gui_msg) +
+                          (size_t)count * sizeof(struct gui_msg))) return -1;
+    stat_batch_messages++;
+    stat_batch_records += (unsigned long long)count;
+    for (int i = 0; i < count; i++) {
+        const uint8_t *record = buf + sizeof(struct gui_msg) +
+                                (size_t)i * sizeof(struct gui_msg);
+        struct gui_msg msg;
+        memcpy(&msg, record, sizeof(msg));
+        if (msg.type == GUI_HELLO || msg.type == GUI_CREATE_WINDOW ||
+            msg.type == GUI_IMAGE_BEGIN || msg.type == GUI_IMAGE_DATA ||
+            msg.type == GUI_BATCH || msg.type == GUI_SYNC) return -1;
+        if (handle_single_message(client, record, (ssize_t)sizeof(struct gui_msg)) != 0)
+            return -1;
+        if (!client->used) return 0;
+    }
+    return 0;
+}
+
 static void service_client(struct client *client) {
     static uint8_t buf[16384];
-    for (int i = 0; i < 64; i++) {
+    for (int i = 0; i < 512; i++) {
         ssize_t n = ipc_recv(client->fd, buf, sizeof(buf), IPC_MSG_DONTWAIT);
         if (n == 0) {
             disconnect_client(client);
@@ -1515,6 +1820,13 @@ static struct rect menu_rect(void) {
     return r;
 }
 
+static void invalidate_menu_area(void) {
+    struct rect r = menu_rect();
+    invalidate_rect(r.x - 8, r.y - 8, r.w + 16, r.h + 16);
+    struct rect start = start_button_rect();
+    invalidate_rect(start.x - 2, start.y - 2, start.w + 4, start.h + 4);
+}
+
 static int point_in_rect(int x, int y, struct rect r) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
@@ -1570,16 +1882,34 @@ static void draw_desktop_icons(struct canvas *c) {
 static void draw_widget(struct canvas *c, struct window *win, struct widget *widget) {
     int x = window_content_x(win) + widget->x;
     int y = window_content_y(win) + widget->y;
-    canvas_clip(c, window_content_x(win), window_content_y(win),
-                window_content_x(win) + win->cw, window_content_y(win) + win->ch);
+    int saved_cx0 = c->cx0;
+    int saved_cy0 = c->cy0;
+    int saved_cx1 = c->cx1;
+    int saved_cy1 = c->cy1;
+    canvas_clip_intersect(c, window_content_x(win), window_content_y(win),
+                          window_content_x(win) + win->cw,
+                          window_content_y(win) + win->ch);
+    if (c->cx0 >= c->cx1 || c->cy0 >= c->cy1) {
+        c->cx0 = saved_cx0;
+        c->cy0 = saved_cy0;
+        c->cx1 = saved_cx1;
+        c->cy1 = saved_cy1;
+        return;
+    }
     if (widget->type == GUI_BUTTON) {
         uint32_t top = widget->pressed ? 0x1d4fa3 : (widget->hover ? 0x4a86f5 : 0x2f6fed);
         uint32_t bottom = widget->pressed ? 0x2f6fed : (widget->hover ? 0x2f6fed : 0x1d4fa3);
         round_rect(c, x, y, widget->w, widget->h, 8, top);
-        canvas_clip(c, x, y + widget->h / 2, x + widget->w, y + widget->h);
+        int clip_cx0 = c->cx0;
+        int clip_cy0 = c->cy0;
+        int clip_cx1 = c->cx1;
+        int clip_cy1 = c->cy1;
+        canvas_clip_intersect(c, x, y + widget->h / 2, x + widget->w, y + widget->h);
         round_rect(c, x, y, widget->w, widget->h, 8, bottom);
-        canvas_clip(c, window_content_x(win), window_content_y(win),
-                    window_content_x(win) + win->cw, window_content_y(win) + win->ch);
+        c->cx0 = clip_cx0;
+        c->cy0 = clip_cy0;
+        c->cx1 = clip_cx1;
+        c->cy1 = clip_cy1;
         if (win->focused_widget == widget->id) {
             round_rect_border(c, x - 2, y - 2, widget->w + 4, widget->h + 4, 10, 0x88ffffffu);
         }
@@ -1602,30 +1932,49 @@ static void draw_widget(struct canvas *c, struct window *win, struct widget *wid
             cursor_px += 8;
         }
         if (cursor_px > avail) scroll = cursor_px - avail;
-        canvas_clip(c, x + 4, y + 2, x + widget->w - 4, y + widget->h - 2);
+        int clip_cx0 = c->cx0;
+        int clip_cy0 = c->cy0;
+        int clip_cx1 = c->cx1;
+        int clip_cy1 = c->cy1;
+        canvas_clip_intersect(c, x + 4, y + 2, x + widget->w - 4, y + widget->h - 2);
         draw_text(c, x + 7 - scroll, text_y, widget->text, 1, 0x18202eu);
         if (focused && caret_on) {
             fill_rect(c, x + 7 + cursor_px - scroll, text_y + 1, 2, 14, COL_ACCENT);
         }
-        canvas_clip(c, window_content_x(win), window_content_y(win),
-                    window_content_x(win) + win->cw, window_content_y(win) + win->ch);
+        c->cx0 = clip_cx0;
+        c->cy0 = clip_cy0;
+        c->cx1 = clip_cx1;
+        c->cy1 = clip_cy1;
     } else if (widget->type == GUI_LABEL) {
         draw_text(c, x, y, widget->text, 1, widget->color);
     }
-    canvas_full_clip(c);
+    c->cx0 = saved_cx0;
+    c->cy0 = saved_cy0;
+    c->cx1 = saved_cx1;
+    c->cy1 = saved_cy1;
 }
 
 static void draw_window(struct canvas *c, struct window *win) {
     int ow = window_outer_w(win);
     int oh = window_outer_h(win);
+    if (win->x + ow + 8 <= c->cx0 || win->x - 4 >= c->cx1 ||
+        win->y + oh + 12 <= c->cy0 || win->y - 4 >= c->cy1) return;
     int focused = focused_window == win;
-    round_rect(c, win->x + 5, win->y + 9, ow, oh, 12, 0x38000000u);
-    round_rect(c, win->x + 2, win->y + 5, ow, oh, 12, 0x55000000u);
-    round_rect(c, win->x, win->y, ow, oh, 10, focused ? 0xe8edf5u : 0xc9d1deu);
-    canvas_clip(c, win->x, win->y, win->x + ow, win->y + TITLE_H);
+    round_rect_band(c, win->x + 5, win->y + 9, ow, oh, 12, 14, 0x38000000u);
+    round_rect_band(c, win->x + 2, win->y + 5, ow, oh, 12, 10, 0x55000000u);
+    round_rect_band(c, win->x, win->y, ow, oh, 10, WIN_PAD + 2,
+                    focused ? 0xe8edf5u : 0xc9d1deu);
+    int saved_cx0 = c->cx0;
+    int saved_cy0 = c->cy0;
+    int saved_cx1 = c->cx1;
+    int saved_cy1 = c->cy1;
+    canvas_clip_intersect(c, win->x, win->y, win->x + ow, win->y + TITLE_H);
     gradient_rect(c, win->x, win->y, ow, TITLE_H, focused ? 0x2f6fed : 0x6b7686,
                   focused ? 0x1d4fa3 : 0x4c5563, 255);
-    canvas_full_clip(c);
+    c->cx0 = saved_cx0;
+    c->cy0 = saved_cy0;
+    c->cx1 = saved_cx1;
+    c->cy1 = saved_cy1;
     draw_icon_or_glyph(c, win->icon, win->x + 8, win->y + 5, 24, "J");
     draw_text_clipped(c, win->x + 40, win->y + 9, ow - 40 - 72, win->title, 1, COL_WHITE);
     int btn_y = win->y + 5;
@@ -1640,14 +1989,14 @@ static void draw_window(struct canvas *c, struct window *win) {
     draw_line(c, close_x + 20, btn_y + 7, close_x + 10, btn_y + 17, COL_WHITE);
     int cx = window_content_x(win);
     int cy = window_content_y(win);
-    for (int y = 0; y < win->ch; y++) {
-        int sy = cy + y;
-        if (sy < 0 || sy >= screen_h) continue;
-        for (int x = 0; x < win->cw; x++) {
-            int sx = cx + x;
-            if (sx < 0 || sx >= screen_w) continue;
-            c->px[sy * c->stride + sx] = win->content[y * win->cw + x] & 0xffffffu;
-        }
+    int copy_x0 = maxi(cx, c->cx0);
+    int copy_y0 = maxi(cy, c->cy0);
+    int copy_x1 = mini(cx + win->cw, c->cx1);
+    int copy_y1 = mini(cy + win->ch, c->cy1);
+    for (int sy = copy_y0; sy < copy_y1; sy++) {
+        memcpy(&c->px[sy * c->stride + copy_x0],
+               &win->content[(sy - cy) * win->cw + (copy_x0 - cx)],
+               (size_t)(copy_x1 - copy_x0) * sizeof(uint32_t));
     }
     for (int i = 0; i < MAX_WIDGETS; i++) {
         if (win->widgets[i].used) draw_widget(c, win, &win->widgets[i]);
@@ -1768,11 +2117,29 @@ static void draw_toast(struct canvas *c) {
     if (line2[0]) draw_text_clipped(c, x + 56, y + 30, w - 64, line2, 1, COL_TEXT_DIM);
 }
 
-static void compose(void) {
-    memcpy(backbuffer, wallpaper_px, (size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
+static void rebuild_base_layer(void) {
+    if (!base_layer) return;
+    memcpy(base_layer, wallpaper_px,
+           (size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
+    struct canvas c;
+    c.px = base_layer;
+    c.w = screen_w;
+    c.h = screen_h;
+    c.stride = screen_w;
+    canvas_full_clip(&c);
+    draw_desktop_icons(&c);
+    base_dirty = 0;
+}
+
+static void compose_rect(struct rect r) {
+    stat_compose_pixels += (unsigned long long)r.w * (unsigned long long)r.h;
+    if (base_dirty) rebuild_base_layer();
+    for (int y = r.y; y < r.y + r.h; y++) {
+        memcpy(&backbuffer[y * screen_w + r.x], &base_layer[y * screen_w + r.x],
+               (size_t)r.w * sizeof(uint32_t));
+    }
     struct canvas *c = &screen_canvas;
-    canvas_full_clip(c);
-    draw_desktop_icons(c);
+    canvas_clip(c, r.x, r.y, r.x + r.w, r.y + r.h);
     int order[MAX_WINDOWS];
     int count = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
@@ -1788,14 +2155,30 @@ static void compose(void) {
         }
     }
     for (int i = 0; i < count; i++) draw_window(c, &windows[order[i]]);
-    draw_taskbar(c);
-    if (menu_open) draw_menu(c);
+    if (r.y + r.h > screen_h - TASKBAR_H) draw_taskbar(c);
+    if (menu_open) {
+        struct rect menu = menu_rect();
+        if (rects_touch(r, menu)) draw_menu(c);
+    }
     draw_toast(c);
+    canvas_full_clip(c);
+}
+
+static void compose(void) {
+    dirty_count = merge_rects(dirty, dirty_count);
+    if (dirty_count == 0) {
+        struct rect full = {0, 0, screen_w, screen_h};
+        compose_rect(full);
+    } else {
+        for (int i = 0; i < dirty_count; i++) compose_rect(dirty[i]);
+    }
     scene_dirty = 0;
 }
 
 static void blit_rect(struct rect r) {
     if (r.w <= 0 || r.h <= 0) return;
+    stat_blit_rects++;
+    stat_dirty_pixels += (unsigned long long)r.w * (unsigned long long)r.h;
     struct fb_blit blit;
     blit.x = r.x;
     blit.y = r.y;
@@ -1826,7 +2209,239 @@ static const char *const cursor_shape[] = {
     "      XX    ",
 };
 
-static void draw_cursor_patch(void) {
+static int fallback_to_cpu(const char *reason);
+
+static int gpu_write_rect(uint32_t handle, struct rect r, const uint32_t *pixels,
+                          uint32_t pitch) {
+    if (r.w <= 0 || r.h <= 0) return 0;
+    struct gpu_buffer_io io;
+    memset(&io, 0, sizeof(io));
+    io.handle = handle;
+    io.x = (uint32_t)r.x;
+    io.y = (uint32_t)r.y;
+    io.width = (uint32_t)r.w;
+    io.height = (uint32_t)r.h;
+    io.pitch = pitch;
+    io.pixels = (void *)pixels;
+    if (ioctl(gpu_fd, GPU_IOC_WRITE_BUFFER, &io) != 0) return -1;
+    stat_gpu_writes++;
+    stat_gpu_bytes += (unsigned long long)r.w * (unsigned long long)r.h * 4ULL;
+    return 0;
+}
+
+static int gpu_flip_rect(uint32_t handle, struct rect r) {
+    struct gpu_page_flip flip;
+    memset(&flip, 0, sizeof(flip));
+    flip.scanout_id = 0;
+    flip.handle = handle;
+    flip.x = (uint32_t)r.x;
+    flip.y = (uint32_t)r.y;
+    flip.width = (uint32_t)r.w;
+    flip.height = (uint32_t)r.h;
+    flip.flags = GPU_PAGE_FLIP_WAIT;
+    if (ioctl(gpu_fd, GPU_IOC_PAGE_FLIP, &flip) != 0) return -1;
+    stat_gpu_flips++;
+    struct gpu_wait_fence wait;
+    memset(&wait, 0, sizeof(wait));
+    wait.fence = flip.fence;
+    wait.timeout_ms = 1000;
+    if (flip.fence && ioctl(gpu_fd, GPU_IOC_WAIT_FENCE, &wait) != 0) return -1;
+    return 0;
+}
+
+static void gpu_add_damage(struct rect r) {
+    for (int buffer = 0; buffer < 2; buffer++) {
+        int merged = 0;
+        for (int i = 0; i < gpu_damage_count[buffer]; i++) {
+            if (rects_touch(gpu_damage[buffer][i], r)) {
+                gpu_damage[buffer][i] = rect_union(gpu_damage[buffer][i], r);
+                merged = 1;
+                break;
+            }
+        }
+        if (merged) continue;
+        if (gpu_damage_count[buffer] >= MAX_DIRTY) {
+            gpu_damage[buffer][0].x = 0;
+            gpu_damage[buffer][0].y = 0;
+            gpu_damage[buffer][0].w = screen_w;
+            gpu_damage[buffer][0].h = screen_h;
+            gpu_damage_count[buffer] = 1;
+        } else {
+            gpu_damage[buffer][gpu_damage_count[buffer]++] = r;
+        }
+    }
+}
+
+static int gpu_present_dirty(void) {
+    for (int i = 0; i < dirty_count; i++) gpu_add_damage(dirty[i]);
+    int target = gpu_front == 0 ? 1 : 0;
+    int count = merge_rects(gpu_damage[target], gpu_damage_count[target]);
+    gpu_damage_count[target] = count;
+    if (count == 0) return 0;
+    struct rect bounds = gpu_damage[target][0];
+    for (int i = 0; i < count; i++) {
+        struct rect r = gpu_damage[target][i];
+        bounds = rect_union(bounds, r);
+        stat_blit_rects++;
+        stat_dirty_pixels += (unsigned long long)r.w * (unsigned long long)r.h;
+        if (gpu_write_rect(gpu_buffers[target], r,
+                           &backbuffer[r.y * screen_w + r.x],
+                           (uint32_t)screen_w * 4u) != 0) return -1;
+    }
+    if (gpu_flip_rect(gpu_buffers[target], bounds) != 0) return -1;
+    gpu_front = target;
+    gpu_damage_count[target] = 0;
+    return 0;
+}
+
+static void gpu_shutdown(void) {
+    if (gpu_fd < 0) return;
+    if (gpu_active) {
+        struct gpu_set_cursor cursor;
+        memset(&cursor, 0, sizeof(cursor));
+        cursor.scanout_id = 0;
+        cursor.enabled = 0;
+        ioctl(gpu_fd, GPU_IOC_SET_CURSOR, &cursor);
+        struct gpu_set_scanout scanout;
+        memset(&scanout, 0, sizeof(scanout));
+        scanout.scanout_id = 0;
+        scanout.handle = 0;
+        ioctl(gpu_fd, GPU_IOC_SET_SCANOUT, &scanout);
+        if (gpu_cursor_buffer) {
+            struct gpu_destroy_buffer destroy;
+            memset(&destroy, 0, sizeof(destroy));
+            destroy.handle = gpu_cursor_buffer;
+            ioctl(gpu_fd, GPU_IOC_DESTROY_BUFFER, &destroy);
+        }
+        for (int i = 0; i < 2; i++) {
+            if (!gpu_buffers[i]) continue;
+            struct gpu_destroy_buffer destroy;
+            memset(&destroy, 0, sizeof(destroy));
+            destroy.handle = gpu_buffers[i];
+            ioctl(gpu_fd, GPU_IOC_DESTROY_BUFFER, &destroy);
+        }
+        ioctl(gpu_fd, GPU_IOC_DROP_MASTER, NULL);
+    }
+    close(gpu_fd);
+    gpu_fd = -1;
+    gpu_active = 0;
+    gpu_hw_cursor = 0;
+    gpu_buffers[0] = 0;
+    gpu_buffers[1] = 0;
+    gpu_cursor_buffer = 0;
+    gpu_front = -1;
+    gpu_damage_count[0] = 0;
+    gpu_damage_count[1] = 0;
+}
+
+static int gpu_try_init(char *reason, size_t reason_cap) {
+    gpu_front = -1;
+    if (force_cpu) {
+        copy_str(reason, reason_cap, "forced CPU path");
+        return -1;
+    }
+    gpu_fd = open("/dev/gpu0", O_RDWR);
+    if (gpu_fd < 0) {
+        snprintf(reason, reason_cap, "cannot open /dev/gpu0: %s", strerror(errno));
+        return -1;
+    }
+    struct gpu_info info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(gpu_fd, GPU_IOC_GET_INFO, &info) != 0) {
+        snprintf(reason, reason_cap, "GPU query failed: %s", strerror(errno));
+        close(gpu_fd);
+        gpu_fd = -1;
+        return -1;
+    }
+    if (!info.present) {
+        copy_str(reason, reason_cap, "no VirtioGPU device");
+        close(gpu_fd);
+        gpu_fd = -1;
+        return -1;
+    }
+    if (info.preferred_width < 320 || info.preferred_height < 240 ||
+        info.preferred_width > 4096 || info.preferred_height > 4096 ||
+        info.scanout_count == 0) {
+        copy_str(reason, reason_cap, "unsupported VirtioGPU mode");
+        close(gpu_fd);
+        gpu_fd = -1;
+        return -1;
+    }
+    if (ioctl(gpu_fd, GPU_IOC_SET_MASTER, NULL) != 0) {
+        snprintf(reason, reason_cap, "GPU master unavailable: %s", strerror(errno));
+        close(gpu_fd);
+        gpu_fd = -1;
+        return -1;
+    }
+    gpu_active = 1;
+    screen_w = (int)info.preferred_width;
+    screen_h = (int)info.preferred_height;
+    for (int i = 0; i < 2; i++) {
+        struct gpu_create_buffer create;
+        memset(&create, 0, sizeof(create));
+        create.width = (uint32_t)screen_w;
+        create.height = (uint32_t)screen_h;
+        create.format = GPU_FORMAT_XRGB8888;
+        create.flags = GPU_BUFFER_SCANOUT;
+        if (ioctl(gpu_fd, GPU_IOC_CREATE_BUFFER, &create) != 0) {
+            snprintf(reason, reason_cap, "GPU buffer creation failed: %s",
+                     strerror(errno));
+            gpu_shutdown();
+            return -1;
+        }
+        gpu_buffers[i] = create.handle;
+    }
+    if (info.features & GPU_FEATURE_HARDWARE_CURSOR) {
+        struct gpu_create_buffer create;
+        memset(&create, 0, sizeof(create));
+        create.width = 64;
+        create.height = 64;
+        create.format = GPU_FORMAT_ARGB8888;
+        create.flags = GPU_BUFFER_CURSOR;
+        if (ioctl(gpu_fd, GPU_IOC_CREATE_BUFFER, &create) == 0) {
+            gpu_cursor_buffer = create.handle;
+            static uint32_t cursor_pixels[64 * 64];
+            memset(cursor_pixels, 0, sizeof(cursor_pixels));
+            struct canvas c;
+            c.px = cursor_pixels;
+            c.w = 64;
+            c.h = 64;
+            c.stride = 64;
+            canvas_full_clip(&c);
+            for (int row = 0; row < 17; row++) {
+                for (int col = 0; cursor_shape[row][col]; col++) {
+                    if (cursor_shape[row][col] == 'X')
+                        cursor_pixels[(row + 1) * 64 + col + 1] = 0x66000000u;
+                }
+            }
+            for (int row = 0; row < 17; row++) {
+                for (int col = 0; cursor_shape[row][col]; col++) {
+                    if (cursor_shape[row][col] == 'X')
+                        cursor_pixels[row * 64 + col] = 0xff000000u;
+                    if (cursor_shape[row][col] == 'W')
+                        cursor_pixels[row * 64 + col] = 0xffffffffu;
+                }
+            }
+            struct rect full = {0, 0, 64, 64};
+            if (gpu_write_rect(gpu_cursor_buffer, full, cursor_pixels, 64 * 4u) == 0) {
+                struct gpu_set_cursor cursor;
+                memset(&cursor, 0, sizeof(cursor));
+                cursor.scanout_id = 0;
+                cursor.handle = gpu_cursor_buffer;
+                cursor.x = screen_w / 2;
+                cursor.y = screen_h / 2;
+                cursor.hot_x = 0;
+                cursor.hot_y = 0;
+                cursor.enabled = 1;
+                if (ioctl(gpu_fd, GPU_IOC_SET_CURSOR, &cursor) == 0)
+                    gpu_hw_cursor = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int draw_cursor_patch(void) {
     int w = 16;
     int h = 20;
     int x = clampi(cursor_x, 0, screen_w - 1);
@@ -1856,30 +2471,77 @@ static void draw_cursor_patch(void) {
             if (cursor_shape[row][col] == 'W') put_px(&c, col, row, COL_WHITE);
         }
     }
-    struct fb_blit blit;
-    blit.x = x;
-    blit.y = y;
-    blit.width = (uint32_t)pw;
-    blit.height = (uint32_t)ph;
-    blit.src_pitch = (uint32_t)w * 4u;
-    blit.pixels = patch;
-    ioctl(fb_fd, FBIO_BLIT, &blit);
+    if (gpu_active) {
+        struct rect r = {x, y, pw, ph};
+        if (gpu_front < 0 || gpu_write_rect(gpu_buffers[gpu_front], r, patch,
+                                            (uint32_t)w * 4u) != 0 ||
+            gpu_flip_rect(gpu_buffers[gpu_front], r) != 0) return -1;
+        gpu_add_damage(r);
+    } else {
+        struct fb_blit blit;
+        blit.x = x;
+        blit.y = y;
+        blit.width = (uint32_t)pw;
+        blit.height = (uint32_t)ph;
+        blit.src_pitch = (uint32_t)w * 4u;
+        blit.pixels = patch;
+        ioctl(fb_fd, FBIO_BLIT, &blit);
+    }
     cursor_drawn_x = x;
     cursor_drawn_y = y;
+    return 0;
 }
 
 static void present(void) {
     int cursor_moved = cursor_x != cursor_drawn_x || cursor_y != cursor_drawn_y;
     if (!scene_dirty && dirty_count == 0 && !cursor_moved) return;
-    if (scene_dirty) compose();
-    long area = 0;
-    for (int i = 0; i < dirty_count; i++) area += (long)dirty[i].w * dirty[i].h;
-    if (area > (long)screen_w * screen_h * 3 / 5) {
-        struct rect full = {0, 0, screen_w, screen_h};
-        blit_rect(full);
+    unsigned long long present_start = now_ns();
+    if (scene_dirty) {
+        unsigned long long compose_start = now_ns();
+        compose();
+        stat_compose_calls++;
+        stat_compose_ns += now_ns() - compose_start;
+    } else {
+        dirty_count = merge_rects(dirty, dirty_count);
+    }
+    int failed = 0;
+    if (gpu_active) {
+        if (dirty_count > 0 && gpu_present_dirty() != 0) failed = 1;
+        if (!failed && gpu_hw_cursor && cursor_moved) {
+            struct gpu_move_cursor move;
+            memset(&move, 0, sizeof(move));
+            move.scanout_id = 0;
+            move.x = clampi(cursor_x, 0, screen_w - 1);
+            move.y = clampi(cursor_y, 0, screen_h - 1);
+            if (ioctl(gpu_fd, GPU_IOC_MOVE_CURSOR, &move) != 0) {
+                gpu_hw_cursor = 0;
+                fprintf(stderr, "ui: hardware cursor failed, using software cursor\n");
+                cursor_drawn_x = -100;
+                cursor_drawn_y = -100;
+                cursor_moved = 1;
+            } else {
+                cursor_drawn_x = move.x;
+                cursor_drawn_y = move.y;
+            }
+        }
+        if (!failed && !gpu_hw_cursor) {
+            if (cursor_moved && cursor_drawn_x >= 0) {
+                struct rect old = {cursor_drawn_x, cursor_drawn_y, 16, 20};
+                old.w = mini(old.w, screen_w - old.x);
+                old.h = mini(old.h, screen_h - old.y);
+                if (old.w > 0 && old.h > 0 && gpu_front >= 0) {
+                    if (gpu_write_rect(gpu_buffers[gpu_front], old,
+                                       &backbuffer[old.y * screen_w + old.x],
+                                       (uint32_t)screen_w * 4u) != 0 ||
+                        gpu_flip_rect(gpu_buffers[gpu_front], old) != 0) failed = 1;
+                    gpu_add_damage(old);
+                }
+            }
+            if (!failed && draw_cursor_patch() != 0) failed = 1;
+        }
     } else {
         for (int i = 0; i < dirty_count; i++) blit_rect(dirty[i]);
-        if (cursor_moved && dirty_count == 0) {
+        if (cursor_moved && cursor_drawn_x >= 0) {
             struct rect old = {cursor_drawn_x, cursor_drawn_y, 16, 20};
             old.x = clampi(old.x, 0, screen_w);
             old.y = clampi(old.y, 0, screen_h);
@@ -1887,9 +2549,13 @@ static void present(void) {
             old.h = mini(old.h, screen_h - old.y);
             blit_rect(old);
         }
+        draw_cursor_patch();
     }
     dirty_count = 0;
-    draw_cursor_patch();
+    if (cursor_moved) stat_cursor_moves++;
+    stat_presents++;
+    stat_present_ns += now_ns() - present_start;
+    if (failed) fallback_to_cpu("GPU presentation failed");
 }
 
 static struct window *window_at(int x, int y) {
@@ -1923,12 +2589,12 @@ static int menu_item_at(int x, int y) {
 
 static void activate_menu_item(int item) {
     if (item >= 0 && item < app_count) {
+        invalidate_menu_area();
         menu_open = 0;
-        invalidate_full();
         launch_app(&apps[item]);
     } else if (item == app_count) {
+        invalidate_menu_area();
         menu_open = 0;
-        invalidate_full();
         cycle_wallpaper();
     } else if (item == app_count + 1) {
         quit_flag = 1;
@@ -1960,7 +2626,8 @@ static void update_hover(int x, int y) {
     int new_start = point_in_rect(x, y, start_button_rect());
     if (new_start != start_hover) {
         start_hover = new_start;
-        invalidate_rect(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+        struct rect r = start_button_rect();
+        invalidate_rect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
     }
     int new_task = -1;
     if (y >= screen_h - TASKBAR_H) {
@@ -1970,8 +2637,15 @@ static void update_hover(int x, int y) {
         }
     }
     if (new_task != task_hover) {
+        if (task_hover >= 0) {
+            struct rect r = taskbar_button_rect(task_hover);
+            invalidate_rect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+        }
         task_hover = new_task;
-        invalidate_rect(0, screen_h - TASKBAR_H, screen_w, TASKBAR_H);
+        if (task_hover >= 0) {
+            struct rect r = taskbar_button_rect(task_hover);
+            invalidate_rect(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+        }
     }
     if (menu_open) {
         int item = menu_item_at(x, y);
@@ -1998,10 +2672,10 @@ static void update_hover(int x, int y) {
         }
     }
     if (new_button != hover_win_button || new_button_win != hover_button_window) {
-        if (hover_button_window) invalidate_window(hover_button_window);
+        if (hover_button_window) invalidate_window_title(hover_button_window);
         hover_win_button = new_button;
         hover_button_window = new_button_win;
-        if (new_button_win) invalidate_window(new_button_win);
+        if (new_button_win) invalidate_window_title(new_button_win);
     }
     for (int i = 0; i < MAX_WINDOWS; i++) {
         if (!windows[i].used) continue;
@@ -2079,16 +2753,17 @@ static void handle_mouse(int x, int y, uint32_t buttons, int wheel) {
                 return;
             }
             if (item == -1) return;
+            invalidate_menu_area();
             menu_open = 0;
-            invalidate_full();
             if (point_in_rect(x, y, start_button_rect())) return;
         }
         if (point_in_rect(x, y, start_button_rect())) {
+            invalidate_menu_area();
             menu_open = !menu_open;
             menu_hover = -1;
             menu_key_sel = -1;
             menu_scroll = 0;
-            invalidate_full();
+            invalidate_menu_area();
             return;
         }
         if (y >= screen_h - TASKBAR_H) {
@@ -2163,8 +2838,9 @@ static void handle_mouse(int x, int y, uint32_t buttons, int wheel) {
                     }
                 } else {
                     if (win->focused_widget != -1) {
+                        invalidate_widget_rect(
+                            win, find_widget(win, win->focused_widget));
                         win->focused_widget = -1;
-                        invalidate_window(win);
                     }
                     send_mouse_event(win, x, y, (int)buttons, 0, 1);
                 }
@@ -2179,17 +2855,35 @@ static void handle_mouse(int x, int y, uint32_t buttons, int wheel) {
         long now = now_ms();
         if (clicked >= 0 && clicked == desktop_last_click &&
             now - desktop_last_click_ms < 500) {
-            desktop_selected = clicked;
+            if (desktop_selected != clicked) {
+                if (desktop_selected >= 0) {
+                    struct rect r = desktop_icon_rect(desktop_selected);
+                    invalidate_rect(r.x, r.y, r.w, r.h);
+                }
+                desktop_selected = clicked;
+                base_dirty = 1;
+                struct rect r = desktop_icon_rect(clicked);
+                invalidate_rect(r.x, r.y, r.w, r.h);
+            }
             desktop_last_click = -1;
-            invalidate_rect(0, 0, screen_w, screen_h - TASKBAR_H);
             launch_app(&apps[clicked]);
             return;
         }
-        desktop_selected = clicked;
+        if (desktop_selected != clicked) {
+            if (desktop_selected >= 0) {
+                struct rect r = desktop_icon_rect(desktop_selected);
+                invalidate_rect(r.x, r.y, r.w, r.h);
+            }
+            desktop_selected = clicked;
+            base_dirty = 1;
+            if (clicked >= 0) {
+                struct rect r = desktop_icon_rect(clicked);
+                invalidate_rect(r.x, r.y, r.w, r.h);
+            }
+        }
         desktop_last_click = clicked;
         desktop_last_click_ms = now;
         if (focused_window) set_focused(NULL);
-        invalidate_rect(0, 0, screen_w, screen_h - TASKBAR_H);
         return;
     }
     if (left_up) {
@@ -2326,9 +3020,11 @@ static int focus_next_widget(struct window *win, int direction) {
         if (ids[i] == win->focused_widget) index = i;
     }
     int next = index < 0 ? 0 : (index + direction + count) % count;
+    struct widget *old_widget = find_widget(win, win->focused_widget);
     win->focused_widget = ids[next];
     caret_on = 1;
-    invalidate_window(win);
+    invalidate_widget_rect(win, old_widget);
+    invalidate_widget_rect(win, find_widget(win, win->focused_widget));
     return 1;
 }
 
@@ -2336,8 +3032,8 @@ static void handle_key(int keysym, const char *utf8, int utf8_len) {
     if (menu_open) {
         int total = app_count + 2;
         if (keysym == GUI_KEY_ESCAPE) {
+            invalidate_menu_area();
             menu_open = 0;
-            invalidate_full();
             return;
         }
         if (keysym == GUI_KEY_DOWN || keysym == GUI_KEY_UP) {
@@ -2380,8 +3076,8 @@ static void handle_key(int keysym, const char *utf8, int utf8_len) {
     }
     if (widget && widget->type == GUI_TEXTBOX) {
         if (keysym == GUI_KEY_ESCAPE) {
+            invalidate_widget_rect(win, widget);
             win->focused_widget = -1;
-            invalidate_window(win);
             return;
         }
         if (textbox_key(win, widget, keysym, utf8, utf8_len)) return;
@@ -2556,9 +3252,58 @@ static void run_timers(void) {
     poll_launches();
 }
 
+static int fallback_to_cpu(const char *reason) {
+    if (!gpu_active) return 0;
+    fprintf(stderr, "ui: %s, falling back to framebuffer %dx%d\n", reason, fb_w, fb_h);
+    gpu_shutdown();
+    screen_w = fb_w;
+    screen_h = fb_h;
+    uint32_t *new_backbuffer = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
+    uint32_t *new_wallpaper = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
+    uint32_t *new_base = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
+    if (!new_backbuffer || !new_wallpaper || !new_base) {
+        free(new_backbuffer);
+        free(new_wallpaper);
+        free(new_base);
+        quit_flag = 1;
+        return -1;
+    }
+    free(backbuffer);
+    free(wallpaper_px);
+    free(base_layer);
+    backbuffer = new_backbuffer;
+    wallpaper_px = new_wallpaper;
+    base_layer = new_base;
+    screen_canvas.px = backbuffer;
+    screen_canvas.w = screen_w;
+    screen_canvas.h = screen_h;
+    screen_canvas.stride = screen_w;
+    canvas_full_clip(&screen_canvas);
+    load_wallpaper_from_config();
+    base_dirty = 1;
+    cursor_x = clampi(cursor_x, 0, screen_w - 1);
+    cursor_y = clampi(cursor_y, 0, screen_h - 1);
+    cursor_drawn_x = -100;
+    cursor_drawn_y = -100;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        if (!windows[i].used) continue;
+        windows[i].x = clampi(windows[i].x, -window_outer_w(&windows[i]) + 80,
+                              maxi(0, screen_w - 80));
+        windows[i].y = clampi(windows[i].y, 0, maxi(0, screen_h - TASKBAR_H - 24));
+    }
+    dirty_count = 0;
+    invalidate_full();
+    present();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    const char *stats_env = getenv("JAPOS_UI_STATS");
+    ui_stats = stats_env && stats_env[0] == '1';
+    const char *force_env = getenv("JAPOS_UI_FORCE_CPU");
+    force_cpu = force_env && force_env[0] == '1';
     const char *home = getenv("HOME");
     if (home && home[0]) copy_str(home_dir, sizeof(home_dir), home);
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
@@ -2578,8 +3323,20 @@ int main(int argc, char **argv) {
         close(fb_fd);
         return 1;
     }
-    screen_w = clampi((int)info.width, 320, 4096);
-    screen_h = clampi((int)info.height, 240, 4096);
+    fb_w = clampi((int)info.width, 320, 4096);
+    fb_h = clampi((int)info.height, 240, 4096);
+    screen_w = fb_w;
+    screen_h = fb_h;
+    char gpu_reason[160] = "";
+    if (gpu_try_init(gpu_reason, sizeof(gpu_reason)) == 0) {
+        fprintf(stderr, "ui: using VirtioGPU %dx%d with %s cursor\n", screen_w,
+                screen_h, gpu_hw_cursor ? "hardware" : "software");
+    } else {
+        screen_w = fb_w;
+        screen_h = fb_h;
+        fprintf(stderr, "ui: using framebuffer fallback %dx%d (%s)\n", screen_w,
+                screen_h, gpu_reason);
+    }
     cursor_x = screen_w / 2;
     cursor_y = screen_h / 2;
     listen_fd = ipc_create("ui", IPC_PUBLIC);
@@ -2589,20 +3346,24 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "ui: cannot create IPC service: %s\n", strerror(errno));
         }
+        gpu_shutdown();
         close(fb_fd);
         return 1;
     }
     mouse_fd = open("/dev/mouse", O_RDONLY | O_NONBLOCK);
     if (mouse_fd < 0) {
         fprintf(stderr, "ui: cannot open /dev/mouse: %s\n", strerror(errno));
+        gpu_shutdown();
         close(listen_fd);
         close(fb_fd);
         return 1;
     }
     backbuffer = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
     wallpaper_px = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
-    if (!backbuffer || !wallpaper_px) {
+    base_layer = calloc((size_t)screen_w * (size_t)screen_h, sizeof(uint32_t));
+    if (!backbuffer || !wallpaper_px || !base_layer) {
         fprintf(stderr, "ui: out of memory\n");
+        gpu_shutdown();
         close(mouse_fd);
         close(listen_fd);
         close(fb_fd);
@@ -2624,6 +3385,7 @@ int main(int argc, char **argv) {
     if (ioctl(fb_fd, FBIO_SET_GRAPHICS, &graphics) != 0) {
         fprintf(stderr, "ui: cannot enable graphics mode: %s\n", strerror(errno));
         if (term_saved) tcsetattr(0, TCSANOW, &saved_term);
+        gpu_shutdown();
         close(mouse_fd);
         close(listen_fd);
         close(fb_fd);
@@ -2679,8 +3441,12 @@ int main(int argc, char **argv) {
                     if (n >= (ssize_t)sizeof(struct mouse_event)) {
                         int total = (int)(n / (ssize_t)sizeof(struct mouse_event));
                         for (int j = 0; j < total; j++) {
-                            int mx = events[j].x * screen_w / 1024;
-                            int my = events[j].y * screen_h / 768;
+                            if (j + 1 < total && events[j].wheel == 0 &&
+                                events[j + 1].wheel == 0 &&
+                                events[j].buttons == events[j + 1].buttons &&
+                                events[j].buttons == mouse_buttons) continue;
+                            int mx = events[j].x * screen_w / fb_w;
+                            int my = events[j].y * screen_h / fb_h;
                             handle_mouse(mx, my, events[j].buttons, events[j].wheel);
                         }
                     }
@@ -2694,17 +3460,40 @@ int main(int argc, char **argv) {
         }
         run_timers();
         present();
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].used && clients[i].sync_pending) {
+                clients[i].sync_pending = 0;
+                send_msg(&clients[i], GUI_SYNC_ACK, 0, 0, 0, 0, 0, 0, NULL);
+            }
+        }
     }
     for (int i = 0; i < MAX_CLIENTS; i++) {
         if (clients[i].used) disconnect_client(&clients[i]);
     }
+    int stats_gpu = gpu_active;
+    int stats_screen_w = screen_w;
+    int stats_screen_h = screen_h;
+    gpu_shutdown();
     int graphics_off = 0;
     ioctl(fb_fd, FBIO_SET_GRAPHICS, &graphics_off);
     if (term_saved) tcsetattr(0, TCSANOW, &saved_term);
     close(mouse_fd);
     close(listen_fd);
     close(fb_fd);
+    if (ui_stats) {
+        fprintf(stderr,
+                "ui: stats backend=%s screen=%dx%d presents=%llu compose_calls=%llu "
+                "compose_ms=%llu present_ms=%llu compose_pixels=%llu "
+                "dirty_pixels=%llu blit_rects=%llu cursor_moves=%llu gpu_writes=%llu "
+                "gpu_flips=%llu gpu_bytes=%llu batch_messages=%llu batch_records=%llu\n",
+                stats_gpu ? "virtio-gpu" : "framebuffer", stats_screen_w, stats_screen_h,
+                stat_presents, stat_compose_calls, stat_compose_ns / 1000000ULL,
+                stat_present_ns / 1000000ULL, stat_compose_pixels, stat_dirty_pixels,
+                stat_blit_rects, stat_cursor_moves, stat_gpu_writes, stat_gpu_flips,
+                stat_gpu_bytes, stat_batch_messages, stat_batch_records);
+    }
     free(backbuffer);
     free(wallpaper_px);
+    free(base_layer);
     return 0;
 }

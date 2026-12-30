@@ -38,6 +38,7 @@ void kmain(uint32_t magic, uint64_t info_addr) {
     pci_init();
     ahci_init();
     ata_init();
+    virtio_gpu_init();
     net_init();
     e1000_init();
     vfs_init();

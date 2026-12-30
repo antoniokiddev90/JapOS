@@ -222,7 +222,7 @@ static int split_segments(const char *line, char ***segments_out, char ***operat
         if (p[0] == '&' && p[1] == '&') { op = "&&"; op_len = 2; }
         else if (p[0] == '|' && p[1] == '|') { op = "||"; op_len = 2; }
         else if (*p == ';') { op = ";"; op_len = 1; }
-        else if (*p == '&') { op = "&"; op_len = 1; }
+        else if (*p == '&' && !(p > line && p[-1] == '>')) { op = "&"; op_len = 1; }
         if (op) {
             segments[count] = strndup(start, (size_t)(p - start));
             operators[count] = xstrdup(op);
@@ -294,7 +294,9 @@ static int apply_redirects(struct command *command) {
         dup2(fd, 1);
         close(fd);
     }
-    if (command->error_path) {
+    if (command->error_path && strcmp(command->error_path, "&1") == 0) {
+        dup2(1, 2);
+    } else if (command->error_path) {
         int flags = O_WRONLY | O_CREAT | (command->error_append ? O_APPEND : O_TRUNC);
         int fd = open(command->error_path, flags, 0666);
         if (fd < 0) {
@@ -413,7 +415,7 @@ static int run_builtin(struct command *command) {
         printf("Programs in /bin: ls cat mkdir rmdir rm cp mv touch uname whoami id ps kill sleep\n");
         printf("  head tail wc grep find chmod chown ln mount umount df free clear date edit\n");
         printf("  ifconfig udhcp ping wget nc dnsd jap-install switch-root ui japos-ui guidemo adduser\n");
-        printf("  cc chibicc as ld pkg passwd\n");
+        printf("  cc chibicc as ld pkg passwd gpuinfo gputest guibench\n");
         printf("  pkg update|list|search|info|install|remove|upgrade manages .tar packages\n");
         printf("Syntax: cmd | cmd, cmd > file, cmd >> file, cmd < file, cmd &, cmd; cmd, cmd && cmd, cmd || cmd\n");
         return 0;

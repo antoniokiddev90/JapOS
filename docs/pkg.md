@@ -15,7 +15,10 @@ The repository root served by GitHub Pages contains:
 - `packages/<name>-<version>.tar` - the package files
 
 If the `.tar` URL returns HTTP 404, `pkg` falls back to
-`packages/<name>-<version>.tar.b64`, base64-decodes it, and then applies
+`packages/<name>-<version>.tar.b64`, or to numbered parts
+`packages/<name>-<version>.tar.b64.00`, `.01`, ... for packages too
+large to publish as one file, concatenates and base64-decodes them,
+and then applies
 exactly the same size and SHA-256 checks to the decoded tar. This lets the
 repository keep packages base64-encoded in git, where binary uploads through
 the GitHub API would corrupt them, while the index and checksums always
@@ -79,6 +82,11 @@ Unmodified config files are replaced and removed normally.
   dependencies and the list of installed files with their SHA-256
   (`file=` lines, `config=` lines for configuration files)
 - `/var/lib/pkg/staging/` - extraction staging area
+
+A file that already exists with byte-identical content but no package
+owner (for example a library that ships in the base system and as a
+package built from the same source) is adopted by the package instead
+of being treated as a conflict; any different content is refused.
 
 Installation is staged: the tar is downloaded, size and SHA-256 are
 verified against the index, the whole tar is validated, files are

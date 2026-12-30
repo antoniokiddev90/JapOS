@@ -23,6 +23,8 @@
 #define GUI_WIDGET_REMOVE 16
 #define GUI_IMAGE_BEGIN 17
 #define GUI_IMAGE_DATA 18
+#define GUI_BATCH 19
+#define GUI_SYNC 20
 
 #define GUI_WELCOME 100
 #define GUI_WINDOW_CREATED 101
@@ -33,6 +35,7 @@
 #define GUI_EVENT_TEXT_ENTER 106
 #define GUI_EVENT_CLOSE 107
 #define GUI_EVENT_FOCUS 108
+#define GUI_SYNC_ACK 110
 
 #define GUI_KEY_ENTER 10
 #define GUI_KEY_BACKSPACE 8
@@ -74,6 +77,7 @@ struct gui_image_chunk {
 #define GUI_FONT_WIDTH 8
 #define GUI_FONT_HEIGHT 16
 #define GUI_IMAGE_CHUNK_MAX ((int)sizeof(((struct gui_image_chunk *)0)->data))
+#define GUI_BATCH_MAX_RECORDS 64
 
 #define GUI_MOUSE_MOVE 0
 #define GUI_MOUSE_DOWN 1

@@ -242,7 +242,10 @@ void irq_dispatch(regs_t *regs) {
     else if (irq == 1) keyboard_irq();
     else if (irq == 4) serial_irq();
     else if (irq == 12) mouse_irq();
-    else e1000_irq();
+    else {
+        virtio_gpu_irq();
+        e1000_irq();
+    }
     pic_eoi(irq);
     if (need_resched) schedule();
     if ((regs->cs & 3) == 3) signal_deliver(regs);

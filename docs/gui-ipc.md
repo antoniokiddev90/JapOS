@@ -16,6 +16,7 @@ Files:
 | `userland/libc/include/gui.h` | Public API, installed as `/usr/include/gui.h` |
 | `userland/gui/gui.c` | libgui implementation, installed as `/usr/lib/libgui.a` |
 | `userland/utils/guidemo.c` | Demo/test client using only the public API |
+| `userland/utils/guibench.c` | Synchronized frame benchmark using only the public API |
 | `userland/ui/ui.c` | The window manager (server side) |
 
 Inside JapOS an app is one C file linked against libgui:
@@ -113,6 +114,8 @@ Rules:
 | `GUI_WIDGET_REMOVE` | 16 | `window`, `a` = widget id |
 | `GUI_IMAGE_BEGIN` | 17 | `window`, `a,b` = x,y, `c,d` = w,h, `e` = w*h*4 bytes |
 | `GUI_IMAGE_DATA` | 18 | `window`, `a` = byte offset, `b` = bytes in this chunk, then `b` RGBA bytes |
+| `GUI_BATCH` | 19 | `a` = record count (1..64), then that many `gui_msg` records |
+| `GUI_SYNC` | 20 | no fields; WM answers `GUI_SYNC_ACK` after presenting |
 
 The icon name is a basename: the WM loads `/usr/share/icons/<name>.png`
 (for example `notes`, `files`, `term`, `snake`) and falls back to a
@@ -121,7 +124,8 @@ app name from `GUI_HELLO`; an empty icon name resets to the generic
 icon.
 
 Window content size is clamped by the WM to at least 120x80 and at most
-960x660 (further limited by the screen, 1024x768 by default).
+960x660 (further limited by the screen: the VirtioGPU preferred mode,
+1280x800 under QEMU, or the 1024x768 framebuffer fallback).
 `GUI_WINDOW_CREATED` reports the actual size. The WM supports 16
 clients, 16 windows in total and 32 widgets per window.
 
@@ -129,8 +133,25 @@ Drawing goes into a retained per-window canvas: it survives the window
 being covered, moved or minimized, and there is no expose/redraw event.
 Widgets are composited above the canvas. Drawing commands only change
 the canvas; send `GUI_PRESENT` after a batch to make the WM repaint the
-window content. Widget changes repaint their own rectangle, but calling
-present after them is harmless and keeps the pattern simple.
+window content. The WM tracks the bounding box of drawing commands
+since the last present per window, so present repaints only the damaged
+rectangle, not the whole content. Widget changes repaint their own
+old and new rectangles, but calling present after them is harmless and
+keeps the pattern simple.
+
+libgui batches drawing, widget, title, icon and present records into
+one `GUI_BATCH` IPC message of up to 64 records automatically. The
+batch is flushed when it fills, by `gui_present`, `gui_poll_event`,
+`gui_create_window`, image drawing, `gui_destroy_window`,
+`gui_disconnect`, `gui_flush` and `gui_end_batch`. A queued call
+therefore reports argument errors immediately, while a transport error
+can surface at the next flush instead. `gui_begin_batch` /
+`gui_end_batch` nest: inside an explicit batch, `gui_present` queues
+the present record without flushing, so several windows can be drawn
+and presented in one IPC message. Handshake, image and sync messages
+are never batched. The WM validates the whole batch shape and each
+record with the same rules as single messages; a malformed record
+drops the connection, exactly as a malformed single message does.
 
 Re-sending a widget message with an existing id replaces that widget
 (position, size, text and type). That is how a label is updated. Beware
@@ -164,6 +185,7 @@ on that window.
 | `GUI_EVENT_TEXT_ENTER` | 106 | `window`, `a` = widget id, `text` = current content |
 | `GUI_EVENT_CLOSE` | 107 | `window` |
 | `GUI_EVENT_FOCUS` | 108 | `window`, `a` = 1 focused, 0 unfocused |
+| `GUI_SYNC_ACK` | 110 | answer to `GUI_SYNC`, sent after the WM presents |
 
 Mouse: `c` is a button bitmask (`GUI_MOUSE_LEFT` 1, `GUI_MOUSE_RIGHT`
 2, `GUI_MOUSE_MIDDLE` 4), `d` is wheel steps (positive up), and `e` is
@@ -260,8 +282,19 @@ int gui_draw_image_rgba(gui_t *gui, int window, int x, int y, int width,
 int gui_draw_image_file(gui_t *gui, int window, const char *path, int x, int y,
                         int width, int height);
 int gui_present(gui_t *gui, int window);
+int gui_flush(gui_t *gui);
+int gui_begin_batch(gui_t *gui);
+int gui_end_batch(gui_t *gui);
+int gui_sync(gui_t *gui);
 ```
 
+Drawing calls are queued into the automatic IPC batch described above;
+`gui_present` queues the present record and flushes unless an explicit
+`gui_begin_batch` is open. `gui_flush` sends any queued records now.
+`gui_sync` flushes, asks the WM for a sync acknowledgement and waits
+(up to 5 seconds) until the WM has composed and presented everything
+sent so far, queueing any events that arrive meanwhile; benchmarks and
+tests use it to measure presented frames instead of queued drawing.
 Zero-size rectangles and zero-radius circles are no-ops returning 0.
 Negative sizes, text scale outside 1..4, circle radius above 2000,
 image size above 960x660 and unknown window ids fail locally with
@@ -389,6 +422,20 @@ int main(void) {
 }
 ```
 
+`guibench` (source `userland/utils/guibench.c`) creates a fixed set of
+windows, draws the same primitive mix every frame and calls `gui_sync`
+per frame, printing fps and ms per frame; run it with the WM on the
+GPU path and again with `JAPOS_UI_FORCE_CPU=1` for an A/B measurement,
+and start the WM with `JAPOS_UI_STATS=1` for compose/present counters.
+
+TinyGL contexts in windows: `gui_gl_create(gui, window)` creates a
+TinyGL context sized to the window content, `gui_gl_swap_buffers(gl)`
+presents only the damaged rectangle, and `gui_gl_stats` reports frames,
+damage and convert/present time. Link `-lgui -lTinyGL` and include
+`<GL/gl.h>`; see `docs/tinygl.md` for the full API, the fullscreen
+`<tgl_japos.h>` surface and the CPU fallback rules. `gldemo` is the
+reference app.
+
 `guidemo` (source `userland/utils/guidemo.c`) is the larger reference:
 drawing primitives, an optional JPG/PNG argument drawn with
 `gui_draw_image_file`, a counter button, a textbox echoing on Enter,
@@ -418,12 +465,15 @@ for (;;) {
 
 Drain pending input before stepping (poll with 0 in a loop, or keep the
 latest mouse position / key state) so a burst of mouse-move events does
-not delay the frame. Each drawing call is one IPC message and the queue
-holds 32, so a frame with hundreds of primitives blocks until the WM
-catches up: redraw only what changed (erase the old sprite with a
+not delay the frame. Drawing calls are batched by libgui into IPC
+messages of up to 64 records, and the WM coalesces presents when a
+client runs ahead, but a frame with hundreds of primitives still costs
+WM drawing time: redraw only what changed (erase the old sprite with a
 filled rect, draw the new one), batch static scenery once into the
-retained canvas, and present once per frame. At 60 fps a frame budget
-of a few dozen messages is comfortable.
+retained canvas, and present once per frame. The WM repaints only the
+damaged bounding box of each window and composes only dirty screen
+rectangles, on the VirtioGPU scanout when available and on the
+framebuffer otherwise, with identical visible behavior.
 
 ## Guide for the phase-3 apps
 

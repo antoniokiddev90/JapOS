@@ -205,6 +205,10 @@ static int64_t sys_ioctl(regs_t *regs) {
     uint64_t request = regs->rsi;
     if (request >= FBIOGET_INFO && request <= FBIO_SET_GRAPHICS)
         return devfs_fb_ioctl(f, request, (void *)regs->rdx);
+    if (request >= GPU_IOC_GET_INFO && request <= GPU_IOC_MOVE_CURSOR) {
+        if (!devfs_is_gpu(f)) return -EINVAL;
+        return gpu_ioctl(f, request, (void *)regs->rdx);
+    }
     if (request >= 0x8910 && request <= 0x89ff) {
         struct ifreq data;
         if (copy_from_user(&data, (void *)regs->rdx, sizeof(data)) != 0) return -EFAULT;
