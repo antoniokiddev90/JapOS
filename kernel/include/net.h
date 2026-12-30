@@ -117,6 +117,8 @@ void e1000_init(void);
 void e1000_irq(void);
 int e1000_poll_rx(void);
 void net_device_register(const uint8_t mac[6], int (*transmit)(const uint8_t *frame, size_t len));
+int net_device_present(void);
+void net_device_unregister(int (*transmit)(const uint8_t *frame, size_t len));
 void net_device_set_link(int link_up);
 void net_device_irq(void);
 void net_input_frame(const uint8_t *frame, size_t len);

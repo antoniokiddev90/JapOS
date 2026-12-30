@@ -246,6 +246,7 @@ void irq_dispatch(regs_t *regs) {
         virtio_gpu_irq();
         e1000_irq();
     }
+    jmod_irq_notify(irq);
     pic_eoi(irq);
     if (need_resched) schedule();
     if ((regs->cs & 3) == 3) signal_deliver(regs);

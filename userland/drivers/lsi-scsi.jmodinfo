@@ -1,0 +1,7 @@
+name=lsi-scsi
+version=1.0.0
+type=disk
+description=LSI 53C8xx SCSI host adapter driver
+depends=pci-core
+pci=1000:0012,1000:0030,1000:0001,1000:000b,1000:000c,1000:000f
+caps=pci-config,mmio,portio,dma,irq,blkdev

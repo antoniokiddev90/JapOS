@@ -1,0 +1,7 @@
+name=pci-core
+version=1.0.0
+type=pci
+description=PCI bus provider with device enumeration for dependent drivers
+depends=-
+pci=8086:1237,8086:29c0,8086:1234
+caps=pci-config,pci-scan

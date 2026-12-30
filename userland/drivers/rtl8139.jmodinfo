@@ -1,0 +1,7 @@
+name=rtl8139
+version=1.0.0
+type=network
+description=Realtek RTL8139 PCI Fast Ethernet driver
+depends=pci-core
+pci=10ec:8139
+caps=pci-config,portio,dma,irq,net-raw

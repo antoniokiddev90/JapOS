@@ -1,10 +1,11 @@
 #include "kernel.h"
 
-enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK, DEV_MOUSE, DEV_FB, DEV_GPU };
+enum dev_kind { DEV_ROOT, DEV_TTY, DEV_NULL, DEV_ZERO, DEV_RANDOM, DEV_KBD, DEV_SERIAL, DEV_BLOCK, DEV_MOUSE, DEV_FB, DEV_GPU, DEV_CUSTOM };
 struct dev_private {
     int kind;
     struct blkdev *blk;
     uint64_t partition_offset;
+    char custom_name[32];
 };
 static const struct inode_ops devfs_ops;
 static struct inode *dev_inode(uint32_t mode, int kind, struct blkdev *blk, uint64_t partition_offset) {
@@ -48,6 +49,8 @@ static int dev_read(struct file *f, void *buf, size_t len) {
         return mouse_read(buf, len, (f->flags & O_NONBLOCK) != 0);
     case DEV_GPU:
         return -EINVAL;
+    case DEV_CUSTOM:
+        return jmod_custom_read(priv->custom_name, buf, len, (f->flags & O_NONBLOCK) != 0);
     case DEV_FB: {
         int result = console_fb_read(f->offset, buf, len);
         if (result > 0) f->offset += (uint64_t)result;
@@ -86,6 +89,8 @@ static int dev_write(struct file *f, const void *buf, size_t len) {
     case DEV_MOUSE:
     case DEV_GPU:
         return -EINVAL;
+    case DEV_CUSTOM:
+        return jmod_custom_write(priv->custom_name, buf, len);
     case DEV_FB: {
         int result = console_fb_write(f->offset, buf, len);
         if (result > 0) f->offset += (uint64_t)result;
@@ -131,6 +136,17 @@ static int dev_readdir(struct file *f, uint64_t index, char *name, uint64_t *ino
         }
         current++;
     }
+    for (int i = 0; ; i++) {
+        char custom_name[32];
+        if (jmod_custom_list(i, custom_name, sizeof(custom_name)) != 0) break;
+        if (current == index) {
+            strcpy(name, custom_name);
+            *ino = 201000 + (uint64_t)i;
+            *type = 2;
+            return 0;
+        }
+        current++;
+    }
     for (struct blkdev *blk = blkdev_first(); blk; blk = blk->next) {
         if (current == index) {
             strcpy(name, blk->name);
@@ -161,6 +177,12 @@ static struct inode *dev_lookup(struct inode *dir, const char *name) {
             return dev_inode(S_IFCHR | mode, dev_entries[i].kind, NULL, 0);
         }
     }
+    if (jmod_custom_exists(name)) {
+        struct inode *inode = dev_inode(S_IFCHR | 0660, DEV_CUSTOM, NULL, 0);
+        struct dev_private *priv = inode->private;
+        strncpy(priv->custom_name, name, sizeof(priv->custom_name) - 1);
+        return inode;
+    }
     struct blkdev *blk = blkdev_find(name);
     if (blk) return dev_inode(S_IFBLK | 0660, DEV_BLOCK, blk, 0);
     size_t len = strlen(name);
@@ -189,6 +211,57 @@ int devfs_is_gpu(struct file *f) {
     struct dev_private *priv = f->inode->private;
     return priv->kind == DEV_GPU;
 }
+static int devfs_fb_forward_present(const struct fb_blit *blit) {
+    if (blit->width == 0 || blit->height == 0) return 0;
+    if (blit->width > 32768 || blit->height > 32768 || blit->src_pitch > 16777216)
+        return -EINVAL;
+    if ((uint64_t)blit->src_pitch < (uint64_t)blit->width * 4) return -EINVAL;
+    struct fb_info info;
+    int64_t bound_x = 32768;
+    int64_t bound_y = 32768;
+    if (console_fb_info(&info) == 0) {
+        bound_x = info.width;
+        bound_y = info.height;
+    }
+    int64_t dst_x0 = blit->x < 0 ? 0 : blit->x;
+    int64_t dst_y0 = blit->y < 0 ? 0 : blit->y;
+    int64_t dst_x1 = (int64_t)blit->x + blit->width;
+    int64_t dst_y1 = (int64_t)blit->y + blit->height;
+    if (dst_x1 > bound_x) dst_x1 = bound_x;
+    if (dst_y1 > bound_y) dst_y1 = bound_y;
+    if (dst_x1 <= dst_x0 || dst_y1 <= dst_y0) return 0;
+    uint32_t clip_width = (uint32_t)(dst_x1 - dst_x0);
+    uint32_t clip_height = (uint32_t)(dst_y1 - dst_y0);
+    uint64_t src_x0 = (uint64_t)(dst_x0 - blit->x);
+    uint64_t src_y0 = (uint64_t)(dst_y0 - blit->y);
+    uint32_t tile_width = clip_width < 256 ? clip_width : 256;
+    uint32_t tile_rows = 1024 / tile_width;
+    uint8_t *buffer = kmalloc(4096);
+    if (!buffer) return -ENOMEM;
+    const uint8_t *src = (const uint8_t *)blit->pixels;
+    int result = 0;
+    for (uint32_t ty = 0; ty < clip_height && result == 0; ty += tile_rows) {
+        uint32_t rows = clip_height - ty < tile_rows ? clip_height - ty : tile_rows;
+        for (uint32_t tx = 0; tx < clip_width; tx += tile_width) {
+            uint32_t cols = clip_width - tx < tile_width ? clip_width - tx : tile_width;
+            for (uint32_t row = 0; row < rows; row++) {
+                const uint8_t *src_row = src + (src_y0 + ty + row) * blit->src_pitch +
+                                         (src_x0 + tx) * 4;
+                if (copy_from_user(buffer + (size_t)row * cols * 4, src_row,
+                                   (size_t)cols * 4) != 0) {
+                    result = -EFAULT;
+                    break;
+                }
+            }
+            if (result != 0) break;
+            result = jmod_display_present((uint32_t)(dst_x0 + tx), (uint32_t)(dst_y0 + ty),
+                                          cols, rows, buffer, cols * 4);
+            if (result != 0) break;
+        }
+    }
+    kfree(buffer);
+    return result;
+}
 int devfs_fb_ioctl(struct file *f, uint64_t request, void *arg) {
     if (!devfs_is_fb(f)) return -EINVAL;
     if (request == FBIOGET_INFO) {
@@ -200,7 +273,11 @@ int devfs_fb_ioctl(struct file *f, uint64_t request, void *arg) {
     if (request == FBIO_BLIT) {
         struct fb_blit blit;
         if (copy_from_user(&blit, arg, sizeof(blit)) != 0) return -EFAULT;
-        return console_fb_blit(&blit);
+        int result = console_fb_blit(&blit);
+        if (result != 0 && result != -ENODEV) return result;
+        int present = devfs_fb_forward_present(&blit);
+        if (present == -ENODEV) return result;
+        return present;
     }
     if (request == FBIO_SET_GRAPHICS) {
         int enabled = 0;
@@ -217,6 +294,8 @@ static int dev_poll(struct file *f, int events) {
             if (console_input_ready()) result |= 0x001;
         } else if (priv->kind == DEV_MOUSE) {
             if (mouse_poll_ready()) result |= 0x001;
+        } else if (priv->kind == DEV_CUSTOM) {
+            result |= jmod_custom_poll(priv->custom_name, events) & 0x001;
         } else result |= 0x001;
     }
     if (events & 0x004) result |= 0x004;

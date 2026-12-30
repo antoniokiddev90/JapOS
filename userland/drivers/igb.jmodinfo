@@ -1,0 +1,7 @@
+name=igb
+version=1.0.0
+type=network
+description=Intel igb 82576/82580/I210 Ethernet driver
+depends=pci-core
+pci=8086:10c9,8086:10e6,8086:150e,8086:150f,8086:1510,8086:1511,8086:1533,8086:1539
+caps=pci-config,mmio,dma,irq,net-raw

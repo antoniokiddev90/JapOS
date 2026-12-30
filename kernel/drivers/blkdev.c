@@ -7,6 +7,12 @@ void blkdev_register(struct blkdev *dev) {
     blkdev_list = dev;
     kprintf("blkdev: %s %lu MB\n", dev->name, dev->sectors * dev->sector_size / (1024 * 1024));
 }
+void blkdev_unregister(struct blkdev *dev) {
+    struct blkdev **link = &blkdev_list;
+    while (*link && *link != dev) link = &(*link)->next;
+    if (*link) *link = dev->next;
+    dev->next = NULL;
+}
 struct blkdev *blkdev_find(const char *name) {
     for (struct blkdev *dev = blkdev_list; dev; dev = dev->next) {
         if (strcmp(dev->name, name) == 0) return dev;

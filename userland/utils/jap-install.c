@@ -385,7 +385,9 @@ int main(int argc, char **argv) {
         "usr/apps/tetris", "usr/apps/pong", "bin/pkg", "etc/pkg.conf", "bin/passwd",
         "bin/gpuinfo", "bin/gputest", "bin/guibench", "usr/include/sys/gpu.h",
         "bin/gldemo", "usr/lib/libTinyGL.a", "usr/include/GL/gl.h",
-        "usr/include/tgl_japos.h"
+        "usr/include/tgl_japos.h", "bin/modctl", "usr/lib/libjmod.a",
+        "usr/include/sys/jmod.h", "lib/modules/pci-core.jmod",
+        "lib/modules/rtl8139.jmod", "lib/modules/modules.index"
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         if (verify_file(required[i]) != 0) return 1;

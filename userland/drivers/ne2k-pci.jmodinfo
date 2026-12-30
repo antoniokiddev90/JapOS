@@ -1,0 +1,7 @@
+name=ne2k-pci
+version=1.0.0
+type=network
+description=NE2000 PCI Ethernet driver
+depends=pci-core
+pci=10ec:8029,4a14:5000,1050:0940,11f6:1401,8e2e:3000,8c4a:1980,10bd:0e34,1106:0926
+caps=pci-config,portio,irq,net-raw

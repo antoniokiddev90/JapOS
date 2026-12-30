@@ -1,0 +1,8 @@
+name=usb-storage
+version=1.0.0
+type=disk
+description=USB mass storage Bulk-Only Transport disk driver for /dev/usb0
+depends=-
+depends-any=uhci,ehci,xhci
+pci=-
+caps=blkdev

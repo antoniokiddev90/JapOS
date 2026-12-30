@@ -6,7 +6,7 @@ if [ ! -f share/icons/start.png ] && [ ! -f share/icons/start.jpg ]; then
     python3 tools/make_placeholders.py || echo "mkinitrd: warning: could not generate placeholders, desktop will use fallback artwork"
 fi
 rm -rf "$stage"
-mkdir -p "$stage/bin/include" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/tmp" "$stage/mnt" "$stage/root" "$stage/home/user/Desktop" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share/icons" "$stage/usr/share/wallpapers" "$stage/usr/share/applications" "$stage/usr/apps" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging"
+mkdir -p "$stage/bin/include" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/tmp" "$stage/mnt" "$stage/root" "$stage/home/user/Desktop" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share/icons" "$stage/usr/share/wallpapers" "$stage/usr/share/applications" "$stage/usr/apps" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging" "$stage/lib/modules"
 cp build/bin/* "$stage/bin/"
 if [ -d build/apps ]; then cp build/apps/* "$stage/usr/apps/"; fi
 cp build/bin/shell "$stage/bin/sh"
@@ -16,6 +16,13 @@ cp -R userland/libc/include/. "$stage/usr/include/"
 cp build/crt0.o build/libc.a "$stage/usr/lib/"
 if [ -f build/libgui.a ]; then cp build/libgui.a "$stage/usr/lib/"; fi
 if [ -f build/libTinyGL.a ]; then cp build/libTinyGL.a "$stage/usr/lib/"; fi
+if [ -f build/libjmod.a ]; then cp build/libjmod.a "$stage/usr/lib/"; fi
+if [ -d build/modules ]; then cp build/modules/*.jmod "$stage/lib/modules/"; fi
+for module in build/modules/*.jmod; do
+    [ -f "$module" ] || continue
+    base=$(basename "$module" .jmod)
+    printf '%s %s.jmod\n' "$base" "$base" >> "$stage/lib/modules/modules.index"
+done
 mkdir -p "$stage/usr/include/GL"
 cp userland/tinygl/include/GL/gl.h userland/tinygl/include/GL/oscontext.h "$stage/usr/include/GL/"
 if [ -f userland/gui/gui_protocol.h ]; then cp userland/gui/gui_protocol.h "$stage/usr/include/"; fi
@@ -35,7 +42,9 @@ find "$stage/usr/include" -type f -exec chmod 644 {} +
 chmod 1777 "$stage/tmp"
 find "$stage/usr/share" -type d -exec chmod 755 {} +
 find "$stage/usr/share" -type f -exec chmod 644 {} +
-chmod 755 "$stage" "$stage/bin" "$stage/bin/include" "$stage/etc" "$stage/etc/ssl" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/mnt" "$stage/root" "$stage/home" "$stage/home/user" "$stage/home/user/Desktop" "$stage/usr" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share" "$stage/usr/apps" "$stage/usr/bin" "$stage/var" "$stage/var/lib" "$stage/var/lib/pkg" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging"
+chmod 755 "$stage/lib" "$stage/lib/modules"
+find "$stage/lib/modules" -maxdepth 1 -type f -exec chmod 644 {} +
+chmod 755 "$stage" "$stage/bin" "$stage/bin/include" "$stage/etc" "$stage/etc/ssl" "$stage/etc/ssl/certs" "$stage/dev" "$stage/proc" "$stage/mnt" "$stage/root" "$stage/home" "$stage/home/user" "$stage/home/user/Desktop" "$stage/usr" "$stage/usr/include" "$stage/usr/lib" "$stage/usr/share" "$stage/usr/apps" "$stage/usr/bin" "$stage/var" "$stage/var/lib" "$stage/var/lib/pkg" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging" "$stage/lib/modules" "$stage/usr/bin" "$stage/var/lib/pkg/installed" "$stage/var/lib/pkg/cache" "$stage/var/lib/pkg/staging" "$stage/lib/modules"
 python3 - "$stage" <<'PYEOF'
 import os
 import sys

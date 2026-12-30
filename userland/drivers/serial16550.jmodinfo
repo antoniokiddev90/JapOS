@@ -1,0 +1,7 @@
+name=serial16550
+version=1.0.0
+type=custom
+description=PCI 16550 UART serial driver for /dev/ttys1 at 115200 8n1
+depends=pci-core
+pci=1b36:0002
+caps=pci-config,portio,chardev

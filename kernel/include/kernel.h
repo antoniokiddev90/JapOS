@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include "jmod.h"
 
 #define PAGE_SIZE 4096ULL
 #define PAGE_MASK (~(PAGE_SIZE - 1))
@@ -497,6 +498,7 @@ struct address_space *vmm_clone_address_space(struct address_space *src);
 void vmm_destroy_address_space(struct address_space *as);
 int vmm_map(struct address_space *as, uint64_t virt, uint64_t phys, uint64_t flags);
 int vmm_unmap(struct address_space *as, uint64_t virt);
+int vmm_unmap_no_free(struct address_space *as, uint64_t virt);
 uint64_t vmm_translate(struct address_space *as, uint64_t virt);
 uint64_t vmm_get_pte(struct address_space *as, uint64_t virt);
 int vmm_set_flags(struct address_space *as, uint64_t virt, uint64_t flags);
@@ -524,6 +526,7 @@ struct blkdev {
     struct blkdev *next;
 };
 void blkdev_register(struct blkdev *dev);
+void blkdev_unregister(struct blkdev *dev);
 struct blkdev *blkdev_find(const char *name);
 struct blkdev *blkdev_first(void);
 int blkdev_read(struct blkdev *dev, uint64_t offset, void *buf, size_t len);
@@ -635,6 +638,7 @@ struct task {
     uint64_t kernel_stack_top;
     uint64_t kernel_rsp;
     struct address_space *as;
+    void *jmod;
     struct file *fds[MAX_FDS];
     char cwd[256];
     uint32_t uid, gid, euid, egid;
@@ -688,6 +692,17 @@ int strncpy_from_user(char *dst, const char *src, size_t max);
 int user_ptr_valid(const void *ptr, size_t n, int write);
 
 void syscall_init(void);
+int64_t jmod_syscall(uint64_t number, regs_t *regs);
+void jmod_irq_notify(uint8_t irq);
+void jmod_task_exit(struct task *task);
+void jmod_format_proc(char *buf, size_t size);
+int jmod_custom_read(const char *name, void *buf, size_t len, int nonblock);
+int jmod_custom_write(const char *name, const void *buf, size_t len);
+int jmod_custom_poll(const char *name, int events);
+int jmod_custom_exists(const char *name);
+int jmod_custom_list(int index, char *name, size_t size);
+int jmod_fs_mount(const char *source, const char *target, const char *type);
+int jmod_display_present(uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void *pixels, uint32_t pitch);
 void syscall_dispatch(regs_t *regs);
 void irq_dispatch(regs_t *regs);
 void exception_dispatch(regs_t *regs);

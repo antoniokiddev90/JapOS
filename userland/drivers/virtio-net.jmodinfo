@@ -1,0 +1,7 @@
+name=virtio-net
+version=1.0.0
+type=network
+description=Virtio network device driver
+depends=pci-core
+pci=1af4:1000,1af4:1041
+caps=pci-config,mmio,portio,dma,irq,net-raw

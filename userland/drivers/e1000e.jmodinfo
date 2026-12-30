@@ -1,0 +1,7 @@
+name=e1000e
+version=1.0.0
+type=network
+description=Intel e1000e PCI Express Ethernet driver
+depends=pci-core
+pci=8086:10d3,8086:10d5,8086:10de,8086:10eb,8086:10ef,8086:10f0,8086:1502,8086:1503
+caps=pci-config,mmio,dma,irq,net-raw

@@ -100,7 +100,7 @@ static void e1000_delay(void) {
 static int e1000_supported(uint16_t device) {
     return device == 0x100e || device == 0x100f || device == 0x1010 ||
            device == 0x1019 || device == 0x1026 || device == 0x107c ||
-           device == 0x10d3 || device == 0x150c;
+           device == 0x150c;
 }
 static uint16_t e1000_eeprom_read(uint8_t address) {
     e1000_write(E1000_EERD, 1U | ((uint32_t)address << 8));

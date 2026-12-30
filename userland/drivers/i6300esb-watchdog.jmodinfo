@@ -1,0 +1,7 @@
+name=i6300esb-watchdog
+version=1.0.0
+type=custom
+description=Intel 6300ESB watchdog timer driver for /dev/watchdog
+depends=pci-core
+pci=8086:25ab
+caps=pci-config,mmio,chardev

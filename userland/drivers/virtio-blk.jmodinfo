@@ -1,0 +1,7 @@
+name=virtio-blk
+version=1.0.0
+type=disk
+description=Virtio block device driver
+depends=pci-core
+pci=1af4:1001,1af4:1042
+caps=pci-config,mmio,portio,dma,irq,blkdev

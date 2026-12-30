@@ -31,6 +31,9 @@ TINYGL_C := $(filter-out userland/tinygl/src/glx.c userland/tinygl/src/nglx.c,$(
 TINYGL_OBJ := $(patsubst %.c,build/%.o,$(TINYGL_C))
 TINYGL_HEADERS := $(wildcard userland/tinygl/include/GL/*.h) $(wildcard userland/tinygl/src/*.h)
 TINYGL_CFLAGS := $(USER_CFLAGS) -ffile-prefix-map=userland/tinygl= -Iuserland/tinygl/include -Iuserland/tinygl/src -DBYTE_ORDER=1234 -DLITTLE_ENDIAN=1234 -DBIG_ENDIAN=4321 -Wno-sign-compare -Wno-unused-but-set-variable -Wno-missing-field-initializers -Wno-implicit-fallthrough
+DRIVER_SRC := $(wildcard userland/drivers/*.c)
+DRIVER_ELF := $(patsubst userland/drivers/%.c,build/drivers/%.elf,$(DRIVER_SRC))
+MODULES := $(patsubst userland/drivers/%.c,build/modules/%.jmod,$(DRIVER_SRC))
 SHARE_FILES := $(wildcard share/icons/* share/wallpapers/* share/applications/* etc/ui.conf)
 USER_BIN := build/bin/init build/bin/shell build/bin/edit build/bin/ui build/bin/chibicc build/bin/as build/bin/ld $(UTIL_BIN) $(APP_BIN)
 KERNEL_HEADERS := $(wildcard kernel/include/*.h)
@@ -38,12 +41,13 @@ LIBC_HEADERS := $(shell find userland/libc/include -name '*.h')
 QEMU_NET := -netdev user,id=net0 -device e1000,netdev=net0,mac=52:54:00:12:34:56
 QEMU_CPU := -cpu qemu64,+rdrand,+rdseed
 
-.PHONY: all kernel userland initrd iso run run-disk clean placeholders
+.PHONY: all kernel userland initrd iso modules run run-disk clean placeholders
 all: iso
 kernel: build/japos.elf
 userland: $(USER_BIN)
 initrd: build/initrd.tar
 iso: build/japos.iso
+modules: $(MODULES)
 placeholders:
 	python3 tools/make_placeholders.py
 
@@ -172,6 +176,26 @@ build/bin/gldemo: userland/utils/gldemo.c build/crt0.o build/libc.a build/libgui
 	$(CLANG) $(USER_CFLAGS) -Iuserland/tinygl/include -c $< -o build/utils/gldemo.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/gldemo.o build/libgui.a build/libTinyGL.a build/libc.a
 
+build/libjmod.a: userland/jmod/libjmod.c userland/jmod/jmod_names.c userland/libc/include/sys/jmod.h $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/jmod
+	$(CLANG) $(USER_CFLAGS) -c userland/jmod/libjmod.c -o build/jmod/libjmod.o
+	$(CLANG) $(USER_CFLAGS) -c userland/jmod/jmod_names.c -o build/jmod/jmod_names.o
+	$(AR) rcs $@ build/jmod/libjmod.o build/jmod/jmod_names.o
+
+build/bin/modctl: userland/utils/modctl.c build/crt0.o build/libc.a build/libjmod.a userland/linker.ld userland/libc/include/sys/jmod.h $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/utils
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/modctl.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/modctl.o build/jmod/jmod_names.o build/libc.a
+
+build/drivers/%.elf: userland/drivers/%.c build/crt0.o build/libc.a build/libjmod.a userland/linker.ld userland/libc/include/sys/jmod.h $(LIBC_HEADERS)
+	@mkdir -p $(dir $@) build/drivers-obj
+	$(CLANG) $(USER_CFLAGS) -c $< -o build/drivers-obj/$*.o
+	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/drivers-obj/$*.o build/libjmod.a build/libc.a
+
+build/modules/%.jmod: build/drivers/%.elf userland/drivers/%.jmodinfo tools/mkjmod.py
+	@mkdir -p $(dir $@)
+	python3 tools/mkjmod.py userland/drivers/$*.jmodinfo $< $@
+
 build/bin/guidemo: userland/utils/guidemo.c build/crt0.o build/libc.a build/libgui.a userland/linker.ld $(LIBC_HEADERS)
 	@mkdir -p $(dir $@) build/utils
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/guidemo.o
@@ -192,7 +216,7 @@ build/bin/%: userland/utils/%.c build/crt0.o build/libc.a userland/linker.ld $(L
 	$(CLANG) $(USER_CFLAGS) -c $< -o build/utils/$*.o
 	$(LD) -T userland/linker.ld -o $@ build/crt0.o build/utils/$*.o build/libc.a
 
-build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) build/libTinyGL.a $(TINYGL_HEADERS) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
+build/initrd.tar: $(USER_BIN) build/crt0.o build/libc.a $(LIBGUI) build/libTinyGL.a build/libjmod.a $(MODULES) $(TINYGL_HEADERS) mkinitrd.sh etc/passwd etc/group etc/motd etc/issue etc/rc etc/resolv.conf etc/hosts etc/pkg.conf etc/ssl/certs/ca-certificates.crt $(LIBC_HEADERS) $(CHIBICC_HEADERS) $(SHARE_FILES)
 	sh ./mkinitrd.sh
 
 build/japos.iso: build/japos.elf build/initrd.tar iso/boot/grub/grub.cfg

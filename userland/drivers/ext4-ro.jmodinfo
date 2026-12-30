@@ -1,0 +1,7 @@
+name=ext4-ro
+version=1.0.0
+type=filesystem
+description=ext4 read-only filesystem with extent tree support
+depends=-
+pci=-
+caps=mount

@@ -60,6 +60,20 @@ command-line utilities.
   client graphics API over kernel IPC (`libgui`), plus the legacy
   full-screen `japos-ui` control center
 - Network utilities: udhcp, ping, wget, ifconfig, nc and dnsd
+- Loadable user-space drivers (`.jmod` modules): root-only `modctl`
+  load/unload without rebooting, seven driver types (network, disk,
+  filesystem, display, keyboard, pci, custom), manifest with SHA-256,
+  dependencies and per-type capabilities enforced by the kernel, PCI
+  claim, MMIO, port I/O, DMA and IRQ waiting for the driver process;
+  30 in-tree modules in `/lib/modules` (`pci-core`, network
+  `rtl8139`/`virtio-net`/`ne2k-pci`/`pcnet`/`e1000e`/`igb`/`r8169`,
+  disk `virtio-blk`/`nvme`/`piix-ide`/`lsi-scsi`/`virtio-scsi`, USB
+  `uhci`/`ehci`/`xhci`/`usb-storage`, read-only filesystems
+  `fat32`/`exfat`/`iso9660`/`ext4-ro`, display
+  `bochs-vga`/`qxl`/`vmware-svga`, keyboard
+  `ps2-keyboard`/`usb-hid-keyboard`, custom
+  `virtio-rng`/`serial16550`/`ac97`/`i6300esb-watchdog`), see
+  `docs/drivers.md`
 - Package manager (`pkg`): installs uncompressed .tar packages over
   HTTPS from the JapOS-repo GitHub Pages repository, verifying SHA-256
   against the repository index before installing
@@ -410,7 +424,9 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - kernel/sched: tasks, scheduler, signals, ELF loader
 - kernel/fs: VFS, ramfs/TAR, procfs, devfs, pipes, ext2
 - kernel/drivers: serial, keyboard, mouse, PCI, AHCI, ATA, e1000,
-  VirtioGPU, block layer
+  VirtioGPU, block layer, loadable module subsystem
+- userland/jmod: libjmod driver library and SDK
+- userland/drivers: loadable driver sources and manifests
 - kernel/net: Ethernet, ARP, IPv4, ICMP, UDP, TCP and socket layer
 - kernel/syscall: system call dispatch
 - kernel/lib: string functions, kernel printf, framebuffer console, ChaCha20 CSPRNG
@@ -431,7 +447,7 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - userland/stb: vendored stb_image.h, unmodified upstream file
 - share: desktop icons, wallpapers and .desktop entries for the initrd
 - docs: kernel IPC/mouse/video group, GUI IPC/API, VirtioGPU
-  /dev/gpu0 API and pkg package format documentation
+  /dev/gpu0 API, pkg package format and loadable driver documentation
 - fonts: embedded 8x16 bitmap font
 - etc: passwd, group, motd, issue, rc, resolv.conf, hosts and the Mozilla
   root CA bundle in ssl/certs, copied into the initrd

@@ -83,6 +83,15 @@ int vmm_unmap(struct address_space *as, uint64_t virt) {
     pmm_free_page(phys);
     return 0;
 }
+int vmm_unmap_no_free(struct address_space *as, uint64_t virt) {
+    virt &= PAGE_MASK;
+    int is_large = 0;
+    uint64_t *pte = walk(as, virt, 0, &is_large);
+    if (!pte || !(*pte & VMM_PRESENT) || is_large) return -ENOENT;
+    *pte = 0;
+    invlpg(virt);
+    return 0;
+}
 uint64_t vmm_get_pte(struct address_space *as, uint64_t virt) {
     int is_large = 0;
     uint64_t *pte = walk(as, virt, 0, &is_large);

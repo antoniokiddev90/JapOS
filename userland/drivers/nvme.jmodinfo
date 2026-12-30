@@ -1,0 +1,7 @@
+name=nvme
+version=1.0.0
+type=disk
+description=NVMe solid state drive driver
+depends=pci-core
+pci=1b36:0010,8086:5845,8086:2701,144d:a802,144d:a804,144d:a808
+caps=pci-config,mmio,dma,irq,blkdev

@@ -1,0 +1,8 @@
+name=ps2-keyboard
+version=1.0.0
+type=keyboard
+description=PS/2 keyboard driver on ports 0x60 and 0x64 with scancode set 1
+depends=-
+pci=-
+caps=portio,input-inject
+io-ports=96:5

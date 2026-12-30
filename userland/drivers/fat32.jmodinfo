@@ -1,0 +1,7 @@
+name=fat32
+version=1.0.0
+type=filesystem
+description=FAT32 read-only filesystem with long file names
+depends=-
+pci=-
+caps=mount

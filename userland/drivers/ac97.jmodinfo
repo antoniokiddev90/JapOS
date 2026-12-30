@@ -1,0 +1,7 @@
+name=ac97
+version=1.0.0
+type=custom
+description=Intel AC97 audio playback driver for /dev/ac97 s16le stereo
+depends=pci-core
+pci=8086:2415,8086:2425,8086:2445,8086:2485,8086:24c5,8086:24d5
+caps=pci-config,portio,dma,chardev

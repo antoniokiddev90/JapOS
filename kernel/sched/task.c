@@ -187,6 +187,7 @@ void timer_tick(void) {
 }
 void task_exit(int code) {
     struct task *task = current_task;
+    jmod_task_exit(task);
     cli();
     for (int i = 0; i < MAX_FDS; i++) {
         if (task->fds[i]) {
@@ -237,6 +238,7 @@ int task_fork(regs_t *regs) {
     child->ngroups = parent->ngroups;
     memcpy(child->groups, parent->groups, sizeof(child->groups));
     child->pgid = parent->pgid;
+    child->jmod = NULL;
     child->blocked = parent->blocked;
     memcpy(child->handlers, parent->handlers, sizeof(child->handlers));
     for (int i = 0; i < MAX_FDS; i++) {

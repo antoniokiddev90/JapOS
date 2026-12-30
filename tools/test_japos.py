@@ -241,7 +241,7 @@ def ovmf_args():
 
 
 class Session:
-    def __init__(self, label):
+    def __init__(self, label, extra_args=None, default_net=True):
         if os.path.exists(MONITOR):
             os.unlink(MONITOR)
         self.label = label
@@ -257,11 +257,18 @@ class Session:
             "-drive", "file=" + DISK + ",format=raw,if=none,id=disk0",
             "-device", "ahci,id=ahci0",
             "-device", "ide-hd,drive=disk0,bus=ahci0.0",
-            "-netdev",
-            "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
-            (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
-            "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
         ]
+        if default_net:
+            cmd += [
+                "-netdev",
+                "user,id=net0,hostfwd=tcp::%d-:8080,hostfwd=udp::%d-:18081,hostfwd=tcp::%d-:8443" %
+                (TCP_FORWARD_PORT, UDP_FORWARD_PORT, TLS_FORWARD_PORT),
+                "-device", "e1000,netdev=net0,mac=52:54:00:12:34:56",
+                "-netdev", "user,id=net1",
+                "-device", "rtl8139,netdev=net1,mac=52:54:00:aa:bb:cc",
+            ]
+        if extra_args:
+            cmd += extra_args
         if os.environ.get("JAPOS_GPU") == "1":
             cmd += ["-device", "virtio-gpu-pci"]
         self.process = subprocess.Popen(
@@ -624,6 +631,158 @@ def pkg_tests(session, services):
     print("PKG TESTS PASSED")
 
 
+def module_tests(session):
+    output = session.command("ls /lib/modules", "rtl8139.jmod")
+    for name in ["pci-core", "virtio-net", "ne2k-pci", "pcnet", "e1000e",
+                 "igb", "r8169", "virtio-blk", "nvme", "piix-ide",
+                 "lsi-scsi", "virtio-scsi", "uhci", "ehci", "xhci",
+                 "usb-storage", "fat32", "exfat", "iso9660", "ext4-ro",
+                 "bochs-vga", "qxl", "vmware-svga", "ps2-keyboard",
+                 "usb-hid-keyboard", "virtio-rng", "serial16550", "ac97",
+                 "i6300esb-watchdog"]:
+        if name + ".jmod" not in output:
+            raise AssertionError("module missing from /lib/modules: %r" % name)
+    session.command("modctl info usb-storage", "depends-any: uhci ehci xhci")
+    session.command("modctl info fat32", "type: filesystem")
+    session.command("modctl info bochs-vga", "type: display")
+    session.command("modctl info ps2-keyboard", "type: keyboard")
+    session.command("modctl info usb-hid-keyboard",
+                    "depends-any: uhci ehci xhci")
+    session.command("modctl info virtio-rng", "type: custom")
+    for absent in ["qxl", "vmware-svga", "virtio-rng", "serial16550",
+                   "ac97", "i6300esb-watchdog"]:
+        session.command("modctl load %s; echo %s-exit=$?" % (absent, absent),
+                        absent + "-exit=1")
+    session.command("modctl load fat32", "loaded fat32")
+    session.command("mkdir /tmp/mntfs")
+    session.command("mount -t fat32 /dev/null /tmp/mntfs; echo badfs-exit=$?",
+                    "badfs-exit=1")
+    session.command("modctl unload fat32", "unloaded fat32")
+    session.command("modctl load bochs-vga", "loaded bochs-vga")
+    session.command("dispdraw; echo dispdraw-exit=$?", "dispdraw-exit=0")
+    session.command("modctl unload bochs-vga", "unloaded bochs-vga")
+    session.command("modctl load ps2-keyboard", "loaded ps2-keyboard")
+    session.command("echo ps2-module-alive", "ps2-module-alive")
+    session.command("modctl unload ps2-keyboard", "unloaded ps2-keyboard")
+    session.command("echo builtin-keyboard-back", "builtin-keyboard-back")
+    session.command("modctl load r8169; echo r8169-exit=$?", "r8169-exit=1")
+    session.command("cat /lib/modules/modules.index", "pci-core")
+    session.command("modctl info rtl8139", "type: network")
+    session.command("modctl load rtl8139", "loaded rtl8139")
+    output = session.command("modctl list", "pci-core")
+    if "rtl8139" not in output or "network" not in output:
+        raise AssertionError("lsmod missing rtl8139: %r" % output)
+    session.command("cat /proc/modules", "rtl8139")
+    session.command("modctl unload pci-core; echo unload-dep-exit=$?",
+                    "unload-dep-exit=1")
+    session.command("modctl unload rtl8139", "unloaded rtl8139")
+    session.command("modctl unload pci-core", "unloaded pci-core")
+    session.command("modctl load rtl8139", "loaded rtl8139")
+    output = session.command("modctl info rtl8139", "pid:")
+    pid = re.search(r"pid: (\d+)", output).group(1)
+    session.command("kill -9 " + pid)
+    session.command("sleep 1")
+    output = session.command("modctl list")
+    if "rtl8139" in output.split("DEPENDS", 1)[1]:
+        raise AssertionError("killed module still listed: %r" % output)
+    session.command("echo alive-after-module-kill", "alive-after-module-kill")
+    session.command("modctl unload pci-core", "unloaded pci-core")
+    session.command("cp /lib/modules/rtl8139.jmod /tmp/bad.jmod")
+    session.command("echo x >> /tmp/bad.jmod")
+    session.command("modctl verify /tmp/bad.jmod; echo verify-exit=$?",
+                    "verify-exit=1")
+    session.command("modctl load /tmp/bad.jmod; echo load-bad-exit=$?",
+                    "load-bad-exit=1")
+    session.command(
+        "modctl pack --name bogus --type bogus --caps net-raw "
+        "-o /tmp/bogus.jmod /bin/true; echo pack-exit=$?", "pack-exit=1")
+    session.command(
+        "modctl pack --name needdep --type custom --depends nosuchmod "
+        "--caps chardev -o /tmp/needdep.jmod /bin/true")
+    session.command("modctl load /tmp/needdep.jmod; echo dep-exit=$?",
+                    "dep-exit=1")
+    print("MODULE TESTS PASSED")
+
+
+def prepare_driver_images():
+    images = {}
+    for name in ["vblk", "nvme", "ide", "lsi", "vscsi", "usb"]:
+        path = os.path.join(BUILD, "driver-" + name + ".img")
+        with open(path, "wb") as handle:
+            handle.write(("JAPOS-%s-PATTERN-0123456789\n" % name.upper()).encode().ljust(512, b"\0"))
+            handle.truncate(16 * 1024 * 1024)
+        images[name] = path
+    return images
+
+
+def driver_boot():
+    images = prepare_driver_images()
+    extra = [
+        "-netdev", "user,id=net0",
+        "-device", "e1000e,netdev=net0,mac=52:54:00:12:34:56",
+        "-drive", "file=%s,format=raw,if=none,id=vblk" % images["vblk"],
+        "-device", "virtio-blk-pci,drive=vblk",
+        "-drive", "file=%s,format=raw,if=none,id=nvme" % images["nvme"],
+        "-device", "nvme,drive=nvme,serial=japosnvme",
+        "-drive", "file=%s,format=raw,if=ide,index=3" % images["ide"],
+        "-device", "lsi53c895a,id=lsi0",
+        "-drive", "file=%s,format=raw,if=none,id=lsi" % images["lsi"],
+        "-device", "scsi-hd,drive=lsi,bus=lsi0.0",
+        "-device", "virtio-scsi-pci,id=vscsi0",
+        "-drive", "file=%s,format=raw,if=none,id=vscsi" % images["vscsi"],
+        "-device", "scsi-hd,drive=vscsi,bus=vscsi0.0",
+        "-device", "usb-ehci,id=ehci0",
+        "-drive", "file=%s,format=raw,if=none,id=usb" % images["usb"],
+        "-device", "usb-storage,drive=usb,bus=ehci0.0",
+    ]
+    session = Session("drivers", extra_args=extra, default_net=False)
+    try:
+        session.read_until("create an account): ", timeout=45)
+        session.login("root", "root")
+        session.command("modctl load e1000e", "loaded e1000e")
+        session.command("udhcp eth0", "10.0.2.15")
+        session.command("ping -c 3 10.0.2.2",
+                        "3 packets transmitted, 3 received")
+        for module, device, pattern in [
+                ("virtio-blk", "vblk0", "JAPOS-VBLK-PATTERN"),
+                ("nvme", "nvme0", "JAPOS-NVME-PATTERN"),
+                ("piix-ide", "ide0", "JAPOS-IDE-PATTERN"),
+                ("lsi-scsi", "lsiscsi0", "JAPOS-LSI-PATTERN"),
+                ("virtio-scsi", "vscsi0", "JAPOS-VSCSI-PATTERN")]:
+            session.command("modctl load " + module, "loaded " + module)
+            session.command("head /dev/" + device, pattern)
+            session.command("echo JAPOS-%s-WRITE-OK > /dev/%s" %
+                            (device.upper(), device))
+            session.command("head /dev/" + device,
+                            "JAPOS-%s-WRITE-OK" % device.upper())
+        session.command("modctl load usb-storage", "loaded usb-storage")
+        session.command("head /dev/usb0", "JAPOS-USB-PATTERN")
+        session.command("echo JAPOS-USB0-WRITE-OK > /dev/usb0")
+        session.command("head /dev/usb0", "JAPOS-USB0-WRITE-OK")
+        session.command("modctl unload ehci; echo ehci-unload-exit=$?",
+                        "ehci-unload-exit=1")
+        session.command("modctl unload usb-storage", "unloaded usb-storage")
+        session.command("modctl load usb-storage", "loaded usb-storage")
+        session.command("head /dev/usb0", "JAPOS-USB0-WRITE-OK")
+        session.command("modctl unload nvme", "unloaded nvme")
+        session.command("modctl load nvme", "loaded nvme")
+        session.command("head /dev/nvme0", "JAPOS-NVME0-WRITE-OK")
+        session.command("modctl unload e1000e", "unloaded e1000e")
+        session.command("modctl load e1000e", "loaded e1000e")
+        session.command("udhcp eth0", "10.0.2.15")
+        session.command("ping -c 2 10.0.2.2",
+                        "2 packets transmitted, 2 received")
+        print("DRIVER MATRIX TESTS PASSED")
+    finally:
+        session.close()
+    for name, path in images.items():
+        with open(path, "rb") as handle:
+            head = handle.read(64)
+        if b"WRITE-OK" not in head:
+            raise AssertionError("driver image %s missing guest write: %r" %
+                                 (name, head))
+
+
 def first_boot(services):
     session = Session("first")
     try:
@@ -773,6 +932,7 @@ def first_boot(services):
         wm_tests(session)
         gl_tests(session)
         pkg_tests(session, services)
+        module_tests(session)
         session.command("mount -t ext2 /dev/sda /mnt && ls /mnt", "seed.txt")
         session.command("cat /mnt/seed.txt", "seed-content-from-ext2")
         session.command("echo ext2-write-works > /mnt/written.txt")
@@ -800,6 +960,7 @@ def first_boot(services):
         session.command("test -r /dev/mouse && echo mouse-readable", "mouse-readable")
         session.command("ls -l /bin/japos-ui", "japos-ui")
         session.command("/tmp/egid", "egid=44")
+        session.command("modctl load rtl8139; echo load-exit=$?", "root required")
         session.send("exit\n")
         session.read_until("create an account): ")
         print("FIRST BOOT TESTS PASSED")
@@ -883,6 +1044,7 @@ def main():
     services.start()
     try:
         first_boot(services)
+        driver_boot()
         second_boot(services)
     finally:
         services.close()

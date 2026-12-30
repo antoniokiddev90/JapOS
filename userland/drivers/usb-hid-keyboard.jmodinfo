@@ -1,0 +1,8 @@
+name=usb-hid-keyboard
+version=1.0.0
+type=keyboard
+description=USB HID boot protocol keyboard driver over UHCI EHCI or xHCI
+depends=-
+depends-any=uhci,ehci,xhci
+pci=-
+caps=input-inject

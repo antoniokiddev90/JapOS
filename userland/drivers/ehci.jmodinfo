@@ -1,0 +1,7 @@
+name=ehci
+version=1.0.0
+type=pci
+description=EHCI USB 2.0 host controller driver with usb-ehci IPC service
+depends=pci-core
+pci=8086:24cd,8086:265c,8086:27cc,8086:293a,8086:293c,8086:3a3a
+caps=pci-config,pci-scan,mmio,dma,irq

@@ -1,0 +1,8 @@
+name=piix-ide
+version=1.0.0
+type=disk
+description=Intel PIIX IDE disk driver
+depends=pci-core
+pci=8086:7010,8086:7111,8086:2411,8086:244b,8086:24cb,8086:24db,8086:27df
+caps=pci-config,portio,blkdev
+io-ports=368:648

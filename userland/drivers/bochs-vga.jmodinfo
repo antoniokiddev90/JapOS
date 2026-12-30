@@ -1,0 +1,8 @@
+name=bochs-vga
+version=1.0.0
+type=display
+description=Bochs VGA display driver with VBE dispi modeset
+depends=pci-core
+pci=1234:1111,1234:beef
+caps=pci-config,mmio,portio,display-present
+io-ports=462:3

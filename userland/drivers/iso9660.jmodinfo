@@ -1,0 +1,7 @@
+name=iso9660
+version=1.0.0
+type=filesystem
+description=ISO 9660 read-only filesystem with Rock Ridge and Joliet
+depends=-
+pci=-
+caps=mount

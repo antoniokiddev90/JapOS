@@ -1,0 +1,7 @@
+name=r8169
+version=1.0.0
+type=network
+description=Realtek RTL8168/8111 Gigabit Ethernet driver
+depends=pci-core
+pci=10ec:8168,10ec:8161,10ec:8162,10ec:8169,10ec:8167,10ec:8136,10ec:2502,10ec:2600
+caps=pci-config,mmio,portio,dma,irq,net-raw

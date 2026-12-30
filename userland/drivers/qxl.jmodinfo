@@ -1,0 +1,8 @@
+name=qxl
+version=1.0.0
+type=display
+description=QXL display driver using VGA compatibility dispi mode
+depends=pci-core
+pci=1b36:0100
+caps=pci-config,mmio,portio,display-present
+io-ports=462:3

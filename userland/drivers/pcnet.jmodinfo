@@ -1,0 +1,7 @@
+name=pcnet
+version=1.0.0
+type=network
+description=AMD PCnet32 PCI Ethernet driver
+depends=pci-core
+pci=1022:2000,1022:2001,1023:2000
+caps=pci-config,mmio,portio,dma,irq,net-raw

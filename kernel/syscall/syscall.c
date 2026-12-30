@@ -2,7 +2,7 @@
 #include "net.h"
 
 void syscall_init(void) {
-    kprintf("syscall: int 0x80 interface ready, 98 calls implemented\n");
+    kprintf("syscall: int 0x80 interface ready, 120 calls implemented\n");
 }
 static struct file *get_file(int fd) {
     if (fd < 0 || fd >= MAX_FDS) return NULL;
@@ -546,7 +546,7 @@ static int64_t sys_mount(regs_t *regs) {
         if (!dev) return -ENODEV;
         root = ext2_mount(dev);
         if (!root) return -EINVAL;
-    } else return -ENODEV;
+    } else return jmod_fs_mount(source, target, type);
     int result = vfs_mount(target, root, type, source);
     if (result != 0) inode_put(root);
     return result;
@@ -1298,6 +1298,10 @@ void syscall_dispatch(regs_t *regs) {
     case 503: result = sys_ipc_pair(regs); break;
     case 504: result = sys_ipc_send(regs); break;
     case 505: result = sys_ipc_recv(regs); break;
+    case 510: case 511: case 512: case 513: case 514: case 515: case 516:
+    case 517: case 518: case 519: case 520: case 521: case 522: case 523:
+    case 524: case 525: case 526: case 527: case 528: case 529: case 530:
+    case 531: result = jmod_syscall(regs->rax, regs); break;
     default:
         kprintf("unknown syscall %lu from pid %d\n", regs->rax, current_task->pid);
         result = -ENOSYS;

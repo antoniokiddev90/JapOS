@@ -1,0 +1,7 @@
+name=virtio-rng
+version=1.0.0
+type=custom
+description=Virtio entropy device driver for /dev/hwrng legacy and modern
+depends=pci-core
+pci=1af4:1005,1af4:1044
+caps=pci-config,mmio,portio,dma,irq,chardev

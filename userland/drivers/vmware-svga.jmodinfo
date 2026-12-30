@@ -1,0 +1,7 @@
+name=vmware-svga
+version=1.0.0
+type=display
+description=VMware SVGA display driver with FIFO rectangle updates
+depends=pci-core
+pci=15ad:0405
+caps=pci-config,mmio,portio,display-present

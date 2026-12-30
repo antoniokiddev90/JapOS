@@ -1,0 +1,7 @@
+name=virtio-scsi
+version=1.0.0
+type=disk
+description=Virtio SCSI host bus adapter driver
+depends=pci-core
+pci=1af4:1004,1af4:1048
+caps=pci-config,mmio,portio,dma,irq,blkdev

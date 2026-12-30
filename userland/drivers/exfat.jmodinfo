@@ -1,0 +1,7 @@
+name=exfat
+version=1.0.0
+type=filesystem
+description=exFAT read-only filesystem with long Unicode names
+depends=-
+pci=-
+caps=mount

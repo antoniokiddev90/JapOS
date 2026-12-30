@@ -1,0 +1,7 @@
+name=uhci
+version=1.0.0
+type=pci
+description=UHCI USB 1.1 host controller driver with usb-uhci IPC service
+depends=pci-core
+pci=8086:7020,8086:7112,8086:24c2,8086:24c4,8086:24c7,8086:27c8,8086:27c9,8086:2934
+caps=pci-config,pci-scan,portio,dma,irq

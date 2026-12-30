@@ -230,6 +230,21 @@ void net_device_register(const uint8_t mac[6], int (*transmit)(const uint8_t *fr
     config.present = 1;
     device_transmit = transmit;
 }
+int net_device_present(void) {
+    return config.present;
+}
+void net_device_unregister(int (*transmit)(const uint8_t *frame, size_t len)) {
+    if (device_transmit != transmit) return;
+    device_transmit = NULL;
+    config.present = 0;
+    config.link_up = 0;
+    config.ip = 0;
+    config.netmask = 0;
+    config.gateway = 0;
+    config.dns = 0;
+    memset(config.mac, 0, sizeof(config.mac));
+    memset(arp_cache, 0, sizeof(arp_cache));
+}
 void net_device_set_link(int link_up) {
     config.link_up = link_up;
 }
