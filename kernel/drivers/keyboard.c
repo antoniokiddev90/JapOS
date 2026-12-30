@@ -49,6 +49,10 @@ void keyboard_irq(void) {
         case 0x49: send_escape("\033[5~"); return;
         case 0x51: send_escape("\033[6~"); return;
         case 0x53: send_escape("\033[3~"); return;
+        case 0x5b: /* Left GUI (Win) */
+        case 0x5c: /* Right GUI (Win) */
+            send_escape("\033[W");
+            return;
         case 0x1d: ctrl_down = 1; return;
         default: return;
         }

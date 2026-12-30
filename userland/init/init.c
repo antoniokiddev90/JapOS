@@ -244,6 +244,14 @@ int main(int argc, char **argv) {
     run_rc();
     for (;;) {
         reap_zombies();
+        printf("\033[36m");
+        printf("      _             ___  ____  \n");
+        printf("     | | __ _ _ __ / _ \\/ ___| \n");
+        printf("  _  | |/ _` | '_ \\| | | \\___ \\ \n");
+        printf(" | |_| | (_| | |_) | |_| |___) |\n");
+        printf("  \\___/ \\__,_| .__/ \\___/|____/ \n");
+        printf("             |_|                \n");
+        printf("\033[0m");
         print_file("/etc/issue");
         char username[128];
         char password[128];

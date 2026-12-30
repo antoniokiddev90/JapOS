@@ -192,6 +192,19 @@ static char toast_text[256];
 static long toast_until_ms;
 static struct launch launches[MAX_LAUNCHES];
 static int clock_minute = -1;
+static int locked;
+static uint32_t *lock_px;
+static int lock_w;
+static int lock_h;
+static uint32_t idle_lock_ms = 300000; /* 5 minutes */
+static long last_input_ms;
+static long lock_ignore_until_ms;
+static char lock_wallpaper[256] = "/etc/lock.jpg";
+static char current_user[64] = "user";
+static char avatar_path[256] = "/usr/share/icons/user.png";
+static struct image logo_img;
+static struct image avatar_img;
+static int app_uses[MAX_APPS];
 static int caret_on = 1;
 static long caret_next_ms;
 static char home_dir[256] = "/home/user";
@@ -794,6 +807,131 @@ static int read_config_wallpaper(const char *path, char *out, size_t cap) {
     return found;
 }
 
+static void load_lock_wallpaper(void) {
+    struct image img;
+    memset(&img, 0, sizeof(img));
+    if (load_image_file(lock_wallpaper, &img) != 0) {
+        if (load_image_file("/etc/lock.jpg", &img) != 0) return;
+    }
+    if (lock_px) free(lock_px);
+    lock_px = malloc((size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
+    if (!lock_px) { free(img.px); return; }
+    /* scale cover */
+    for (int y = 0; y < screen_h; y++) {
+        int sy = (int)((long long)y * img.h / (screen_h > 0 ? screen_h : 1));
+        if (sy >= img.h) sy = img.h - 1;
+        for (int x = 0; x < screen_w; x++) {
+            int sx = (int)((long long)x * img.w / (screen_w > 0 ? screen_w : 1));
+            if (sx >= img.w) sx = img.w - 1;
+            lock_px[y * screen_w + x] = img.px[sy * img.w + sx];
+        }
+    }
+    lock_w = screen_w; lock_h = screen_h;
+    free(img.px);
+}
+
+static void load_logo(void) {
+    if (logo_img.px) return;
+    if (load_image_file("/etc/japos-logo-64.png", &logo_img) != 0)
+        load_image_file("/etc/japos-logo.png", &logo_img);
+}
+
+static void load_app_usage(void) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.config/ui-usage", home_dir);
+    FILE *f = fopen(path, "r");
+    char line[256];
+    if (f) {
+        while (fgets(line, sizeof(line), f)) {
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            for (int i = 0; i < app_count; i++) {
+                if (strcmp(apps[i].name, line) == 0) {
+                    app_uses[i] = atoi(eq + 1);
+                    break;
+                }
+            }
+        }
+        fclose(f);
+    }
+    /* stable sort apps by use count descending */
+    for (int i = 0; i < app_count; i++) {
+        for (int j = i + 1; j < app_count; j++) {
+            if (app_uses[j] > app_uses[i]) {
+                struct app_entry tmp = apps[i]; apps[i] = apps[j]; apps[j] = tmp;
+                int u = app_uses[i]; app_uses[i] = app_uses[j]; app_uses[j] = u;
+            }
+        }
+    }
+}
+
+static void save_app_usage(void) {
+    char dir[512], path[512];
+    snprintf(dir, sizeof(dir), "%s/.config", home_dir);
+    mkdir(dir, 0755);
+    snprintf(path, sizeof(path), "%s/.config/ui-usage", home_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < app_count; i++) {
+        if (app_uses[i] > 0) fprintf(f, "%s=%d\n", apps[i].name, app_uses[i]);
+    }
+    fclose(f);
+}
+
+static void note_app_launch(const char *name) {
+    for (int i = 0; i < app_count; i++) {
+        if (strcmp(apps[i].name, name) == 0) { app_uses[i]++; save_app_usage(); return; }
+    }
+}
+
+static void load_current_user(void) {
+    const char *u = getenv("USER");
+    if (u && u[0]) { copy_str(current_user, sizeof(current_user), u); return; }
+    uid_t uid = getuid();
+    FILE *f = fopen("/etc/passwd", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *fields[7]; int n=0; char *save=line;
+        for (char *p=line;;p++) { if (*p==':'||*p=='\n'||*p==0){ int last=(*p=='\n'||*p==0); *p=0; if(n<7)fields[n++]=save; save=p+1; if(last) break; } }
+        if (n>=3 && atoi(fields[2]) == (int)uid) { copy_str(current_user, sizeof(current_user), fields[0]); break; }
+    }
+    fclose(f);
+}
+
+static int wifi_connected(void) {
+    FILE *f = fopen("/proc/net/route", "r");
+    char line[256];
+    if (!f) return 0;
+    int ok = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "eth0") || strstr(line, "wlan")) { ok = 1; break; }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void load_ui_settings(void) {
+    FILE *f = fopen("/etc/ui.conf", "r");
+    char line[512];
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        trim(line);
+        if (!line[0] || line[0]=='#') continue;
+        char *eq=strchr(line,'=');
+        if(!eq) continue; *eq=0; trim(line); trim(eq+1);
+        if (strcmp(line, "lock_wallpaper")==0 && eq[1]) copy_str(lock_wallpaper,sizeof(lock_wallpaper),eq+1);
+        if (strcmp(line, "lock_timeout_seconds")==0) { int v=atoi(eq+1); if(v>=30) idle_lock_ms=(uint32_t)v*1000; }
+        if (strcmp(line, "avatar")==0 && eq[1]) {
+            copy_str(avatar_path, sizeof(avatar_path), eq+1);
+            if (avatar_img.px) { free(avatar_img.px); memset(&avatar_img, 0, sizeof(avatar_img)); }
+            load_image_file(avatar_path, &avatar_img);
+        }
+    }
+    fclose(f);
+}
+
 static void load_wallpaper_from_config(void) {
     char name[256] = "";
     char path[512];
@@ -803,6 +941,21 @@ static void load_wallpaper_from_config(void) {
     if (name[0] && load_wallpaper_named(name) == 0) return;
     render_gradient_wallpaper();
     wallpaper_name[0] = 0;
+}
+
+static void do_lock_screen(void) {
+    locked = 1;
+    menu_open = 0;
+    /* ignore the mouse release / stray keys from the click that locked */
+    lock_ignore_until_ms = now_ms() + 500;
+    last_input_ms = now_ms();
+    invalidate_full();
+}
+
+static void do_unlock_screen(void) {
+    locked = 0;
+    last_input_ms = now_ms();
+    invalidate_full();
 }
 
 static void show_toast(const char *text) {
@@ -1056,6 +1209,7 @@ static void launch_app(const struct app_entry *app) {
             launches[i].pid = pid;
             launches[i].pipe_fd = pipe_fds[0];
             copy_str(launches[i].name, sizeof(launches[i].name), app->name);
+            note_app_launch(app->name);
             return;
         }
     }
@@ -1499,19 +1653,20 @@ static struct rect taskbar_button_rect(int index) {
     return r;
 }
 
+#define MENU_ACTIONS 5
 static int menu_visible_apps(void) {
     int max_panel = screen_h - TASKBAR_H - 16;
-    int fixed = 54 + 14 + 2 * 42 + 16;
-    int visible = (max_panel - fixed) / 46;
-    if (visible > 9) visible = 9;
+    int fixed = 74 + 14 + MENU_ACTIONS * 38 + 16;
+    int visible = (max_panel - fixed) / 44;
+    if (visible > 8) visible = 8;
     if (visible < 1) visible = 1;
     return mini(app_count, visible);
 }
 
 static struct rect menu_rect(void) {
     int visible = menu_visible_apps();
-    int h = 54 + visible * 46 + 14 + 2 * 42 + 16;
-    struct rect r = {8, screen_h - TASKBAR_H - 8 - h, 340, h};
+    int h = 74 + visible * 44 + 14 + MENU_ACTIONS * 38 + 16;
+    struct rect r = {8, screen_h - TASKBAR_H - 8 - h, 360, h};
     return r;
 }
 
@@ -1658,19 +1813,20 @@ static void draw_window(struct canvas *c, struct window *win) {
 
 static void draw_taskbar(struct canvas *c) {
     int y = screen_h - TASKBAR_H;
-    gradient_rect(c, 0, y, screen_w, TASKBAR_H, 0x232f45, 0x121a29, 238);
+    gradient_rect(c, 0, y, screen_w, TASKBAR_H, 0x1b2433, 0x0f1622, 238);
     fill_rect(c, 0, y, screen_w, 1, 0x66ffffffu);
     struct rect start = start_button_rect();
     round_rect(c, start.x, start.y, start.w, start.h, 9,
                menu_open ? COL_ACCENT : (start_hover ? 0x33455fu : 0x27334au));
-    draw_icon_or_glyph(c, "start", start.x + 8, start.y + 3, 28, "J");
-    draw_text(c, start.x + 44, start.y + 9, "Start", 1, COL_WHITE);
+    if (logo_img.px) draw_image_scaled(c, &logo_img, start.x + 6, start.y + 2, 30, 30);
+    else draw_icon_or_glyph(c, "start", start.x + 8, start.y + 3, 28, "J");
+    draw_text(c, start.x + 42, start.y + 9, "JapOS", 1, COL_WHITE);
     int count = taskbar_window_count();
     for (int i = 0; i < count; i++) {
         struct window *win = taskbar_window_at(i);
         if (!win) continue;
         struct rect r = taskbar_button_rect(i);
-        if (r.x + r.w > screen_w - 184) break;
+        if (r.x + r.w > screen_w - 240) break;
         int active = focused_window == win && !win->minimized;
         uint32_t bg = active ? COL_ACCENT : (task_hover == i ? 0x33455fu : 0x27334au);
         if (win->minimized) bg = task_hover == i ? 0x2a3648u : 0x1e2838u;
@@ -1679,6 +1835,10 @@ static void draw_taskbar(struct canvas *c) {
         draw_text_clipped(c, r.x + 36, r.y + 9, r.w - 42, win->title, 1,
                           win->minimized ? COL_TEXT_DIM : COL_WHITE);
     }
+    /* status area */
+    const char *net = wifi_connected() ? "NET" : "NO NET";
+    uint32_t netcol = wifi_connected() ? 0x7ddc9au : 0xff9a9au;
+    draw_text(c, screen_w - 236, y + 15, net, 1, netcol);
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
@@ -1692,7 +1852,6 @@ static void draw_taskbar(struct canvas *c) {
     int clock_w = text_width(clock_text, 1);
     int date_w = text_width(date_text, 1);
     draw_text(c, screen_w - 14 - clock_w, y + 5, clock_text, 1, COL_WHITE);
-    draw_text(c, screen_w - 13 - clock_w, y + 5, clock_text, 1, COL_WHITE);
     draw_text(c, screen_w - 14 - date_w, y + 24, date_text, 1, COL_TEXT_DIM);
 }
 
@@ -1701,45 +1860,52 @@ static void draw_menu(struct canvas *c) {
     round_rect(c, r.x + 4, r.y + 8, r.w, r.h, 14, 0x55000000u);
     round_rect(c, r.x, r.y, r.w, r.h, 14, 0x1c2433u);
     round_rect_border(c, r.x, r.y, r.w, r.h, 14, 0x55ffffffu);
-    draw_icon_or_glyph(c, "start", r.x + 16, r.y + 11, 32, "J");
-    draw_text(c, r.x + 58, r.y + 10, "JapOS", 2, COL_WHITE);
-    draw_text(c, r.x + 58 + text_width("JapOS", 2) + 10, r.y + 24, "Desktop", 1, COL_TEXT_DIM);
+    if (logo_img.px) draw_image_scaled(c, &logo_img, r.x + 14, r.y + 10, 40, 40);
+    else draw_icon_or_glyph(c, "start", r.x + 16, r.y + 11, 32, "J");
+    draw_text(c, r.x + 62, r.y + 10, "JapOS", 2, COL_WHITE);
+    char userline[96];
+    snprintf(userline, sizeof(userline), "User: %s", current_user);
+    draw_text_clipped(c, r.x + 62, r.y + 32, r.w - 130, userline, 1, COL_TEXT_DIM);
+    int av = r.x + r.w - 56;
+    if (avatar_img.px) draw_image_scaled(c, &avatar_img, av, r.y + 10, 40, 40);
+    else draw_icon_or_glyph(c, "user", av, r.y + 10, 40, "U");
+    draw_text(c, r.x + 16, r.y + 58, "Most used apps", 1, 0x9fb0c8u);
     int visible = menu_visible_apps();
-    int list_y = r.y + 54;
+    int list_y = r.y + 74;
     for (int i = 0; i < visible; i++) {
         int index = menu_scroll + i;
         if (index >= app_count) break;
-        int row_y = list_y + i * 46;
+        int row_y = list_y + i * 44;
         if (menu_hover == index || menu_key_sel == index) {
-            round_rect(c, r.x + 8, row_y + 2, r.w - 16, 42, 9, 0x33455fu);
+            round_rect(c, r.x + 8, row_y + 2, r.w - 16, 40, 9, 0x33455fu);
         }
-        draw_icon_or_glyph(c, apps[index].icon, r.x + 16, row_y + 7, 32, "J");
-        draw_text_clipped(c, r.x + 58, row_y + 4, r.w - 70, apps[index].name, 1, COL_WHITE);
+        draw_icon_or_glyph(c, apps[index].icon, r.x + 16, row_y + 6, 30, "J");
+        draw_text_clipped(c, r.x + 56, row_y + 4, r.w - 74, apps[index].name, 1, COL_WHITE);
         if (apps[index].comment[0]) {
-            draw_text_clipped(c, r.x + 58, row_y + 22, r.w - 70, apps[index].comment, 1,
+            draw_text_clipped(c, r.x + 56, row_y + 22, r.w - 74, apps[index].comment, 1,
                               COL_TEXT_DIM);
         }
     }
     if (app_count > visible) {
-        int track_h = visible * 46;
+        int track_h = visible * 44;
         int thumb_h = maxi(24, track_h * visible / app_count);
         int thumb_y = list_y + (track_h - thumb_h) * menu_scroll /
                                    maxi(1, app_count - visible);
         round_rect(c, r.x + r.w - 10, thumb_y, 4, thumb_h, 2, 0x88ffffffu);
     }
-    int sep_y = list_y + visible * 46 + 6;
+    int sep_y = list_y + visible * 44 + 6;
     fill_rect(c, r.x + 14, sep_y, r.w - 28, 1, 0x44ffffffu);
-    const char *labels[2] = {"Change wallpaper", "Exit window manager"};
-    const char *icon_names[2] = {"wallpaper", "power"};
-    for (int i = 0; i < 2; i++) {
+    const char *labels[MENU_ACTIONS] = {"Change wallpaper", "Lock screen", "Restart", "Power off", "Exit window manager"};
+    const char *icon_names[MENU_ACTIONS] = {"wallpaper", "lock", "refresh", "power", "close"};
+    for (int i = 0; i < MENU_ACTIONS; i++) {
         int item = app_count + i;
-        int row_y = sep_y + 8 + i * 42;
+        int row_y = sep_y + 8 + i * 38;
         if (menu_hover == item || menu_key_sel == item) {
-            round_rect(c, r.x + 8, row_y, r.w - 16, 38, 9,
-                       i == 1 ? 0x5a2733u : 0x33455fu);
+            uint32_t bg = (i >= 2) ? 0x5a2733u : 0x33455fu;
+            round_rect(c, r.x + 8, row_y, r.w - 16, 34, 9, bg);
         }
-        draw_icon_or_glyph(c, icon_names[i], r.x + 16, row_y + 5, 28, i == 1 ? "X" : "W");
-        draw_text(c, r.x + 58, row_y + 11, labels[i], 1, COL_WHITE);
+        draw_icon_or_glyph(c, icon_names[i], r.x + 16, row_y + 5, 24, i == 4 ? "X" : ">");
+        draw_text(c, r.x + 52, row_y + 9, labels[i], 1, COL_WHITE);
     }
 }
 
@@ -1768,10 +1934,56 @@ static void draw_toast(struct canvas *c) {
     if (line2[0]) draw_text_clipped(c, x + 56, y + 30, w - 64, line2, 1, COL_TEXT_DIM);
 }
 
+static void draw_lock_screen(struct canvas *c) {
+    if (lock_px) {
+        memcpy(backbuffer, lock_px, (size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
+        fill_rect(c, 0, 0, screen_w, screen_h, 0x33080d18u);
+    } else {
+        gradient_rect(c, 0, 0, screen_w, screen_h, 0x162238, 0x0b111c, 238);
+    }
+    int pw = 440, ph = 232;
+    int px = (screen_w - pw) / 2;
+    int py = (screen_h - ph) / 2 - 20;
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    round_rect(c, px + 5, py + 8, pw, ph, 18, 0x66000000u);
+    round_rect(c, px, py, pw, ph, 18, 0xd8182434u);
+    round_rect_border(c, px, py, pw, ph, 18, 0x66ffffffu);
+    fill_rect(c, px + 20, py + 86, pw - 40, 1, 0x44ffffffu);
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    static const char *const days[] = {"Sunday", "Monday", "Tuesday", "Wednesday",
+                                       "Thursday", "Friday", "Saturday"};
+    char clock_text[16], date_text[48];
+    snprintf(clock_text, sizeof(clock_text), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+    snprintf(date_text, sizeof(date_text), "%s, %02d/%02d/%04d",
+             days[clampi(tmv.tm_wday, 0, 6)], tmv.tm_mday, tmv.tm_mon + 1,
+             tmv.tm_year + 1900);
+    int cw = text_width(clock_text, 3);
+    draw_text(c, px + (pw - cw) / 2 + 1, py + 18 + 1, clock_text, 3, 0x66000000u);
+    draw_text(c, px + (pw - cw) / 2, py + 18, clock_text, 3, COL_WHITE);
+    int dw = text_width(date_text, 1);
+    draw_text(c, px + (pw - dw) / 2, py + 60, date_text, 1, COL_TEXT_DIM);
+    if (avatar_img.px) draw_image_scaled(c, &avatar_img, px + 24, py + 106, 40, 40);
+    else draw_icon_or_glyph(c, "user", px + 24, py + 106, 40, "U");
+    char ul[96]; snprintf(ul, sizeof(ul), "%s", current_user);
+    draw_text_clipped(c, px + 76, py + 108, pw - 110, ul, 2, COL_WHITE);
+    draw_text(c, px + 76, py + 132, "JapOS - Locked", 1, 0x9fb0c8u);
+    draw_text(c, px + 24, py + 168, "Press Enter or click to unlock", 1, COL_WHITE);
+    draw_text(c, px + 24, py + 192, "Ctrl+L to lock | auto-lock in etc/ui.conf", 1, 0x9fb0c8u);
+    if (logo_img.px) draw_image_scaled(c, &logo_img, px + pw - 44, py + 108, 28, 28);
+}
+
 static void compose(void) {
-    memcpy(backbuffer, wallpaper_px, (size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
     struct canvas *c = &screen_canvas;
     canvas_full_clip(c);
+    if (locked) {
+        draw_lock_screen(c);
+        scene_dirty = 0;
+        return;
+    }
+    memcpy(backbuffer, wallpaper_px, (size_t)screen_w * (size_t)screen_h * sizeof(uint32_t));
     draw_desktop_icons(c);
     int order[MAX_WINDOWS];
     int count = 0;
@@ -1908,17 +2120,42 @@ static int menu_item_at(int x, int y) {
     struct rect r = menu_rect();
     if (!point_in_rect(x, y, r)) return -2;
     int visible = menu_visible_apps();
-    int list_y = r.y + 54;
+    int list_y = r.y + 74;
     for (int i = 0; i < visible; i++) {
-        struct rect row = {r.x + 8, list_y + i * 46 + 2, r.w - 16, 42};
+        struct rect row = {r.x + 8, list_y + i * 44 + 2, r.w - 16, 40};
         if (point_in_rect(x, y, row)) return menu_scroll + i;
     }
-    int sep_y = list_y + visible * 46 + 6;
-    for (int i = 0; i < 2; i++) {
-        struct rect row = {r.x + 8, sep_y + 8 + i * 42, r.w - 16, 38};
+    int sep_y = list_y + visible * 44 + 6;
+    for (int i = 0; i < MENU_ACTIONS; i++) {
+        struct rect row = {r.x + 8, sep_y + 8 + i * 38, r.w - 16, 34};
         if (point_in_rect(x, y, row)) return app_count + i;
     }
     return -1;
+}
+
+static void run_cmd(const char *path, const char *label) {
+    if (access(path, X_OK) != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s unavailable (root tool missing)", label);
+        show_toast(msg);
+        return;
+    }
+    if (geteuid() != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s requires root", label);
+        show_toast(msg);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *argv[2]; argv[0] = (char *)path; argv[1] = NULL;
+        execv(path, argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
 }
 
 static void activate_menu_item(int item) {
@@ -1931,6 +2168,17 @@ static void activate_menu_item(int item) {
         invalidate_full();
         cycle_wallpaper();
     } else if (item == app_count + 1) {
+        menu_open = 0;
+        do_lock_screen();
+    } else if (item == app_count + 2) {
+        menu_open = 0;
+        show_toast("Restarting...");
+        run_cmd("/bin/reboot", "Restart");
+    } else if (item == app_count + 3) {
+        menu_open = 0;
+        show_toast("Powering off...");
+        run_cmd("/bin/poweroff", "Power off");
+    } else if (item == app_count + 4) {
         quit_flag = 1;
     }
 }
@@ -2030,6 +2278,11 @@ static void handle_mouse(int x, int y, uint32_t buttons, int wheel) {
     int left_down = (pressed & MOUSE_BUTTON_LEFT) != 0;
     int left_up = (released & MOUSE_BUTTON_LEFT) != 0;
     mouse_buttons = buttons;
+    if (left_down || left_up || wheel != 0 || moved) last_input_ms = now_ms();
+    if (locked) {
+        if (now_ms() >= lock_ignore_until_ms && left_down) do_unlock_screen();
+        return;
+    }
     if (drag_window) {
         if (buttons & MOUSE_BUTTON_LEFT) {
             int old_x = drag_window->x;
@@ -2333,8 +2586,18 @@ static int focus_next_widget(struct window *win, int direction) {
 }
 
 static void handle_key(int keysym, const char *utf8, int utf8_len) {
+    last_input_ms = now_ms();
+    if (locked) {
+        if (now_ms() >= lock_ignore_until_ms &&
+            (keysym == GUI_KEY_ENTER || keysym == ' ' || keysym == GUI_KEY_ESCAPE)) {
+            do_unlock_screen();
+        }
+        return;
+    }
+    /* Ctrl+L locks the screen */
+    if (keysym == 12) { do_lock_screen(); return; }
     if (menu_open) {
-        int total = app_count + 2;
+        int total = app_count + MENU_ACTIONS;
         if (keysym == GUI_KEY_ESCAPE) {
             menu_open = 0;
             invalidate_full();
@@ -2446,6 +2709,12 @@ static void parse_keys(void) {
                     i += 3;
                     continue;
                 }
+                if (final == 'W') { /* Win/Super key */
+                    menu_open = !menu_open;
+                    invalidate_full();
+                    i += 3;
+                    continue;
+                }
                 if (keysym) handle_key(keysym, NULL, 0);
                 i += 3;
                 continue;
@@ -2532,6 +2801,9 @@ static void run_timers(void) {
         clock_minute = tmv.tm_min;
         invalidate_rect(screen_w - 184, screen_h - TASKBAR_H, 184, TASKBAR_H);
     }
+    if (!locked && idle_lock_ms > 0 && last_input_ms > 0 && (uint32_t)(now - last_input_ms) >= idle_lock_ms) {
+        do_lock_screen();
+    }
     if (focused_window && focused_window->focused_widget >= 0 && now >= caret_next_ms) {
         struct widget *widget = find_widget(focused_window, focused_window->focused_widget);
         if (widget && widget->type == GUI_TEXTBOX) {
@@ -2563,6 +2835,7 @@ int main(int argc, char **argv) {
     if (home && home[0]) copy_str(home_dir, sizeof(home_dir), home);
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGHUP, on_signal);
@@ -2614,7 +2887,14 @@ int main(int argc, char **argv) {
     screen_canvas.stride = screen_w;
     canvas_full_clip(&screen_canvas);
     load_apps();
+    load_ui_settings();
+    load_app_usage();
+    if (!avatar_img.px) load_image_file(avatar_path, &avatar_img);
     load_wallpaper_from_config();
+    load_lock_wallpaper();
+    load_logo();
+    load_current_user();
+    last_input_ms = now_ms();
     if (tcgetattr(0, &saved_term) == 0) {
         struct termios raw = saved_term;
         raw.c_lflag &= (unsigned int)~(ICANON | ECHO);
