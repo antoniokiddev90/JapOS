@@ -19,48 +19,11 @@ static const char keymap_shift[128] = {
     0, '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
     '*', 0, ' ', 0
 };
-void keyboard_init(void) {
-    while (inb(0x64) & 0x01) inb(0x60);
-    outb(0x64, 0xae);
-}
 static void send_escape(const char *seq) {
     while (*seq) console_input_byte((uint8_t)*seq++);
 }
 int keyboard_module_owned(void) {
     return module_owned;
-}
-static int controller_wait_write(void) {
-    for (int i = 0; i < 100000; i++) {
-        if (!(inb(0x64) & 0x02)) return 0;
-    }
-    return -1;
-}
-static int controller_read_keyboard_byte(void) {
-    for (int i = 0; i < 100000; i++) {
-        uint8_t status = inb(0x64);
-        if ((status & 0x01) && !(status & 0x20)) return inb(0x60);
-    }
-    return -1;
-}
-static void keyboard_restore_builtin_mode(void) {
-    if (controller_wait_write() != 0) return;
-    outb(0x64, 0x20);
-    int command = controller_read_keyboard_byte();
-    if (command >= 0 && !(command & 0x40)) {
-        if (controller_wait_write() != 0) return;
-        outb(0x64, 0x60);
-        if (controller_wait_write() != 0) return;
-        outb(0x60, (uint8_t)(command | 0x40));
-    }
-    const uint8_t sequence[2] = {0xf0, 0x02};
-    for (int i = 0; i < 2; i++) {
-        if (controller_wait_write() != 0) return;
-        outb(0x60, sequence[i]);
-        for (int j = 0; j < 16; j++) {
-            int response = controller_read_keyboard_byte();
-            if (response == 0xfa || response < 0) break;
-        }
-    }
 }
 void keyboard_set_module_owned(int owned) {
     shift_down = 0;
@@ -71,18 +34,20 @@ void keyboard_set_module_owned(int owned) {
         module_owned = 1;
         return;
     }
-    outb(0x64, 0xae);
-    keyboard_restore_builtin_mode();
+    i8042_restore_keyboard();
     module_owned = 0;
-    for (int i = 0; i < 32; i++) {
-        uint8_t status = inb(0x64);
-        if (!(status & 0x01) || (status & 0x20)) break;
-        keyboard_irq();
-    }
+    i8042_poll();
 }
 void keyboard_irq(void) {
     if (module_owned) return;
-    uint8_t scancode = inb(0x60);
+    for (int i = 0; i < 64; i++) {
+        uint8_t status = inb(0x64);
+        if (!(status & 0x01) || (status & 0x20)) return;
+        keyboard_handle_byte(inb(0x60));
+    }
+}
+void keyboard_handle_byte(uint8_t scancode) {
+    if (module_owned) return;
     if (scancode == 0xe0) {
         extended = 1;
         return;

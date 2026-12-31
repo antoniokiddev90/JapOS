@@ -94,10 +94,14 @@ and close semantics between forked processes, and prints one line per check.
 
 ## Mouse
 
-PS/2 mouse on the second 8042 channel, IRQ12. The driver resets the device,
-tries IntelliMouse wheel mode (sample rates 200, 100, 80, then device id 3
-or 4) and falls back to plain 3-byte packets. Boot without a mouse logs the
-failure and continues; every controller wait is bounded.
+PS/2 mouse or touchpad on the second 8042 channel, IRQ12. The i8042 driver
+configures the controller command byte, resets the device with real-time
+waits, probes for Synaptics and Elantech touchpads, tries IntelliMouse wheel
+mode (sample rates 200, 100, 80, then device id 3 or 4), enables reporting,
+and falls back to plain 3-byte packets. Boot without a mouse logs the failure
+and continues; every controller wait is bounded. A 1 kHz polling fallback
+dispatches pending bytes if interrupt delivery is broken on real hardware.
+See `docs/i8042.md`.
 
 Events are read from `/dev/mouse` as fixed-size `struct mouse_event`
 records from `<sys/mouse.h>`: absolute `x`/`y` clamped to the framebuffer

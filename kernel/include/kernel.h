@@ -427,8 +427,12 @@ void pic_eoi(uint8_t irq);
 void pic_unmask(uint8_t irq);
 void pic_mask(uint8_t irq);
 void pit_init(uint32_t hz);
-void keyboard_init(void);
+void i8042_init(void);
+void i8042_poll(void);
+void i8042_restore_keyboard(void);
+int keyboard_module_owned(void);
 void keyboard_irq(void);
+void keyboard_handle_byte(uint8_t scancode);
 struct mouse_event {
     int32_t x;
     int32_t y;
@@ -438,8 +442,9 @@ struct mouse_event {
     int32_t wheel;
     uint64_t time_ms;
 };
-void mouse_init(void);
+void mouse_configure(int is_present, int has_wheel);
 void mouse_irq(void);
+void mouse_handle_byte(uint8_t byte);
 int mouse_read(void *buf, size_t len, int nonblock);
 int mouse_poll_ready(void);
 int mouse_present(void);

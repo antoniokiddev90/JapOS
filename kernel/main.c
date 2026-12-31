@@ -30,8 +30,7 @@ void kmain(uint32_t magic, uint64_t info_addr) {
     pic_init();
     pit_init(1000);
     kprintf("pic: remapped to vectors 32-47, pit: 1000 Hz\n");
-    keyboard_init();
-    mouse_init();
+    i8042_init();
     random_init();
     pmm_init();
     vmm_init();

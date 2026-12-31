@@ -17,7 +17,8 @@ reference and the honest limits. The handbook also ships inside the system at
 
 - Multiboot2 boot with framebuffer request, serial debug log on COM1
 - GDT with kernel/user segments and TSS, 256-entry IDT, remapped 8259 PIC,
-  1 kHz PIT, PS/2 keyboard with US keymap
+  1 kHz PIT, real-hardware i8042 initialization for PS/2 keyboard and
+  touchpad with US keymap, boot diagnostics and polling fallback
 - Bitmap physical memory manager fed by the Multiboot2 memory map
 - Four-level paging, identity-mapped kernel, per-process address spaces,
   copy-on-write fork, demand-grown user stack
@@ -41,7 +42,8 @@ reference and the honest limits. The handbook also ships inside the system at
 - 98 system calls through int 0x80, including getrandom, supplementary
   groups and a message-oriented IPC subsystem with named services, channel
   pairs, poll integration and per-direction bounded queues
-- PS/2 mouse driver on IRQ12 with IntelliMouse wheel support, absolute
+- PS/2 mouse/touchpad driver on IRQ12 with Synaptics/Elantech detection,
+  IntelliMouse wheel support, absolute
   position tracking and structured events on /dev/mouse (root:video 0660),
   plus setuid/setgid file bits and supplementary groups at login
 - Kernel ChaCha20 CSPRNG behind getrandom, /dev/random and /dev/urandom,
@@ -534,7 +536,7 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 - kernel/mm: physical memory, virtual memory, heap
 - kernel/sched: tasks, scheduler, signals, ELF loader
 - kernel/fs: VFS, ramfs/TAR, procfs, devfs, pipes, ext2
-- kernel/drivers: serial, keyboard, mouse, PCI, AHCI, ATA, e1000,
+- kernel/drivers: serial, i8042, keyboard, mouse, PCI, AHCI, ATA, e1000,
   VirtioGPU, block layer, loadable module subsystem
 - userland/jmod: libjmod driver library and SDK
 - userland/drivers: loadable driver sources and manifests
@@ -558,7 +560,7 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
   contacts, music, pdfviewer, mail, backup, snake, tetris, pong)
 - userland/stb: vendored stb_image.h, unmodified upstream file
 - share: desktop icons, wallpapers and .desktop entries for the initrd
-- docs: kernel IPC/mouse/video group, GUI IPC/API, VirtioGPU
+- docs: i8042 real-hardware input, kernel IPC/mouse/video group, GUI IPC/API, VirtioGPU
   /dev/gpu0 API, pkg package format and loadable driver documentation;
   docs/handbook is the user handbook, also installed to
   /usr/share/doc/handbook in the initrd (Markdown only)
@@ -587,6 +589,8 @@ switch-root, host-side debugfs checks and a clean e2fsck run.
 
 ## Credits
 
+- Antonio ([antoniokiddev90](https://github.com/antoniokiddev90)) is the
+  primary author of JapOS.
 - [Gabriel](https://github.com/gabriel04112013gg-tech) contributed the
   full-screen `japos-ui` control center and the shell `ui` builtin in
   pull request #1, and helped with the design direction of the

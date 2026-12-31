@@ -221,6 +221,7 @@ void task_wake(struct task *task) {
 }
 void timer_tick(void) {
     tick_count++;
+    i8042_poll();
     jmod_irq_tick();
     for (struct task *task = task_list; task; task = task->next) {
         if (task->state == TASK_READY) task->wait_ticks++;

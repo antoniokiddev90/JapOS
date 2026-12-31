@@ -14,89 +14,15 @@ static int32_t mouse_x;
 static int32_t mouse_y;
 static uint32_t mouse_buttons;
 
-static int controller_wait_write(void) {
-    for (int i = 0; i < 100000; i++) {
-        if (!(inb(0x64) & 0x02)) return 0;
+void mouse_configure(int is_present, int has_wheel) {
+    present = is_present;
+    wheel_supported = has_wheel;
+    packet_len = 0;
+    mouse_buttons = 0;
+    if (!mouse_x && !mouse_y) {
+        mouse_x = boot_info.fb_width ? (int32_t)boot_info.fb_width / 2 : 512;
+        mouse_y = boot_info.fb_height ? (int32_t)boot_info.fb_height / 2 : 384;
     }
-    return -1;
-}
-static int controller_wait_read(void) {
-    for (int i = 0; i < 100000; i++) {
-        if (inb(0x64) & 0x01) return 0;
-    }
-    return -1;
-}
-static int controller_write(uint8_t value) {
-    if (controller_wait_write() != 0) return -1;
-    outb(0x64, value);
-    return 0;
-}
-static int data_write(uint8_t value) {
-    if (controller_wait_write() != 0) return -1;
-    outb(0x60, value);
-    return 0;
-}
-static int data_read(void) {
-    if (controller_wait_read() != 0) return -1;
-    return inb(0x60);
-}
-static void drain_controller(void) {
-    for (int i = 0; i < 16 && (inb(0x64) & 0x01); i++) inb(0x60);
-}
-static int mouse_command(uint8_t value) {
-    if (controller_write(0xd4) != 0 || data_write(value) != 0) return -1;
-    int response = data_read();
-    return response == 0xfa ? 0 : -1;
-}
-static int mouse_set_sample_rate(uint8_t rate) {
-    if (mouse_command(0xf3) != 0) return -1;
-    return mouse_command(rate);
-}
-static int mouse_get_id(void) {
-    if (mouse_command(0xf2) != 0) return -1;
-    return data_read();
-}
-void mouse_init(void) {
-    mouse_x = boot_info.fb_width ? (int32_t)boot_info.fb_width / 2 : 512;
-    mouse_y = boot_info.fb_height ? (int32_t)boot_info.fb_height / 2 : 384;
-    controller_write(0xa7);
-    drain_controller();
-    if (controller_write(0xa8) != 0) {
-        kprintf("mouse: PS/2 controller not responding\n");
-        return;
-    }
-    if (controller_write(0x20) != 0) return;
-    int status = data_read();
-    if (status < 0) return;
-    status |= 0x02;
-    status &= ~0x20;
-    if (controller_write(0x60) != 0 || data_write((uint8_t)status) != 0) return;
-    if (mouse_command(0xff) != 0) {
-        kprintf("mouse: no PS/2 mouse detected\n");
-        return;
-    }
-    int bat = data_read();
-    int id = data_read();
-    if (bat != 0xaa || id < 0) {
-        kprintf("mouse: PS/2 mouse self test failed\n");
-        return;
-    }
-    present = 1;
-    if (mouse_set_sample_rate(200) == 0 && mouse_set_sample_rate(100) == 0 &&
-        mouse_set_sample_rate(80) == 0) {
-        int wheel_id = mouse_get_id();
-        if (wheel_id == 3 || wheel_id == 4) wheel_supported = 1;
-    }
-    mouse_set_sample_rate(100);
-    if (mouse_command(0xe8) == 0) mouse_command(0x03);
-    mouse_command(0xe6);
-    if (mouse_command(0xf4) != 0) {
-        present = 0;
-        kprintf("mouse: PS/2 mouse did not enable reporting\n");
-        return;
-    }
-    pic_unmask(12);
-    kprintf("mouse: PS/2 mouse ready on IRQ12%s\n", wheel_supported ? " with wheel" : "");
 }
 static void queue_event(int32_t dx, int32_t dy, int32_t wheel) {
     int32_t width = boot_info.fb_width ? (int32_t)boot_info.fb_width : 1024;
@@ -125,10 +51,14 @@ static void queue_event(int32_t dx, int32_t dy, int32_t wheel) {
     if (mouse_waiter && mouse_waiter->state == TASK_BLOCKED) mouse_waiter->state = TASK_READY;
 }
 void mouse_irq(void) {
-    uint8_t status = inb(0x64);
-    if (!(status & 0x01)) return;
-    uint8_t byte = inb(0x60);
-    if (!present || !(status & 0x20)) return;
+    for (int i = 0; i < 64; i++) {
+        uint8_t status = inb(0x64);
+        if (!(status & 0x01) || !(status & 0x20)) return;
+        mouse_handle_byte(inb(0x60));
+    }
+}
+void mouse_handle_byte(uint8_t byte) {
+    if (!present) return;
     if (packet_len == 0 && !(byte & 0x08)) return;
     packet[packet_len++] = byte;
     int expected = wheel_supported ? 4 : 3;

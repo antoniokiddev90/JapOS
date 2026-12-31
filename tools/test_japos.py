@@ -875,6 +875,8 @@ def first_boot(services):
         for needle in ["JapOS 1.5", "framebuffer:", "initrd:", "ahci:", "blkdev: sda",
                        "net: IPv4 stack ready", "e1000: Intel 100e", "random: ChaCha20 CSPRNG seeded from RDSEED/RDRAND",
                        "eth0: 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
+                       "i8042: status=", "config=", "dual=yes",
+                       "keyboard: PS/2 keyboard ready on IRQ1",
                        "mouse: PS/2 mouse ready on IRQ12",
                        "init: JapOS init started (pid 1)"]:
             if needle not in boot:
